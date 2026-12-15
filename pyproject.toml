@@ -1,0 +1,48 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "film-sim"
+version = "0.1.0"
+description = "First-principles 35 mm colour-negative film simulator: silver-halide crystals, dye clouds and raw scans."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+  { name = "Aditya Patel" },
+  { name = "Mayank" },
+]
+keywords = ["film", "simulation", "color-negative", "silver-halide", "dye-cloud", "raw"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Topic :: Multimedia :: Graphics",
+  "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+  "numpy>=2.0",
+  "scipy>=1.14",
+]
+
+[project.optional-dependencies]
+raw = ["rawpy>=0.24"]
+examples = ["pillow>=11"]
+dev = ["pytest>=8", "pillow>=11", "rawpy>=0.24"]
+
+[project.urls]
+Homepage = "https://github.com/Adityaa-patel/film-sim"
+Source = "https://github.com/Adityaa-patel/film-sim"
+Issues = "https://github.com/Adityaa-patel/film-sim/issues"
+
+[project.scripts]
+film-sim = "film_sim.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -1,0 +1,355 @@
+"""End-to-end simulation, physical-look emergence and CLI tests."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+
+from film_sim import FilmFormat, SimulationConfig, apply_what_if, get_stock, simulate
+from film_sim.cli import main
+from film_sim.stocks import GENERIC_400, REMJETFREE_800
+
+# A 3.6 x 2.4 mm crop of the 36 x 24 mm frame keeps the same 30 um pitch at
+# 120 x 80 pixels, so halation radii are resolved in fast tests.
+CROP_30UM = FilmFormat(
+    name="35mm-3.6x2.4mm-crop", image_width_mm=3.6, image_height_mm=2.4
+)
+
+
+def _cfg(stock=None, **overrides):
+    stock = stock or GENERIC_400
+    options = {"stock": stock, "oversample": 3, "seed": 0, "format": CROP_30UM}
+    options.update(overrides)
+    return SimulationConfig(**options)  # type: ignore[arg-type]
+
+
+def test_geometry_is_reported_as_35mm():
+    cfg = _cfg(format=FilmFormat(), oversample=3)
+    rgb = np.full((40, 60, 3), 0.18, dtype=np.float32)
+    res = simulate(rgb, cfg)
+    geo = res.manifest["geometry"]
+    assert geo["format"] == "35mm"
+    assert geo["image_area_mm"] == [36.0, 24.0]
+    # 60 px across 36 mm -> 600 um per pixel; 40 px * 600 um = 24 mm.
+    assert res.pixel_pitch_um == pytest.approx(600.0)
+    assert geo["covered_width_mm"] == pytest.approx(36.0)
+    assert geo["covered_height_mm"] == pytest.approx(24.0)
+    assert geo["microcell_pitch_um"] == pytest.approx(200.0)
+    assert res.dye_density_ymc.shape == (40, 60, 3)
+    assert res.raw_linear.shape == (40, 60, 3)
+    assert res.raw_linear.dtype == np.float32
+
+
+def test_inverted_flag_does_not_change_the_negative_physics():
+    rng = np.random.default_rng(0)
+    rgb = rng.random((24, 36, 3)).astype(np.float32) * 0.4
+    rgb[8, 18] = (20.0, 15.0, 10.0)
+    neg = simulate(rgb, _cfg(seed=9, inverted=False))
+    both = simulate(rgb, _cfg(seed=9, inverted=True))
+    assert neg.inversion is None and both.inversion is not None
+    assert np.array_equal(neg.raw_linear, both.raw_linear)
+    assert np.array_equal(neg.dye_density_ymc, both.dye_density_ymc)
+    assert np.array_equal(
+        neg.developed_crystals_per_um2, both.developed_crystals_per_um2
+    )
+    assert np.array_equal(neg.exposure.total, both.exposure.total)
+    assert "inversion" not in neg.manifest and "inversion" in both.manifest
+    assert both.manifest["simulation"]["inverted"] is True
+
+
+def test_raw_negative_tones_colours_and_positive_order():
+    # Tiles: black, mid-grey, white, red, green, blue.  Tile width 12 px at
+    # 30 um pitch is much wider than the halo, so tile centres are uncontaminated.
+    colours = [
+        (0.002, 0.002, 0.002),
+        (0.18, 0.18, 0.18),
+        (2.0, 2.0, 2.0),
+        (0.6, 0.06, 0.06),
+        (0.06, 0.6, 0.06),
+        (0.06, 0.06, 0.6),
+    ]
+    rgb = np.zeros((24, 72, 3), dtype=np.float32)
+    for i, c in enumerate(colours):
+        rgb[:, i * 12 : (i + 1) * 12] = c
+    res = simulate(rgb, _cfg(inverted=True))
+    raw = res.raw_linear
+    centre = [raw[12, i * 12 + 6] for i in range(6)]
+    black, mid, white = centre[0], centre[1], centre[2]
+    # Negative: brighter scene -> denser dye -> less scanner light.
+    assert np.all(black > mid) and np.all(mid > white)
+    # Dye fields: cyan in the red patch, magenta in green, yellow in blue.
+    dye = res.dye_density_ymc
+    red_dye = dye[12, 3 * 12 + 6]
+    green_dye = dye[12, 4 * 12 + 6]
+    blue_dye = dye[12, 5 * 12 + 6]
+    assert np.argmax(red_dye) == 2 and red_dye[2] > 1.2
+    assert np.argmax(green_dye) == 1 and green_dye[1] > 1.2
+    assert np.argmax(blue_dye) == 0 and blue_dye[0] > 1.2
+    # Inverted positive recovers the scene hues.
+    pos = res.inversion.positive_linear
+    p_red, p_green, p_blue = (
+        pos[12, 3 * 12 + 6],
+        pos[12, 4 * 12 + 6],
+        pos[12, 5 * 12 + 6],
+    )
+    assert p_red[0] > 1.8 * max(p_red[1], p_red[2])
+    assert p_green[1] > 1.8 * max(p_green[0], p_green[2])
+    assert p_blue[2] > 1.8 * max(p_blue[0], p_blue[1])
+    # Clear ordering in the positive: black < mid < white.
+    assert np.all(pos[12, 0 * 12 + 6] < 0.02)
+    assert 0.1 < np.mean(pos[12, 1 * 12 + 6]) < 0.35
+    assert np.all(pos[12, 2 * 12 + 6] > 0.45)
+
+
+def test_halation_halo_emerges_from_base_reflection():
+    """A bright point on black produces a real halo in the simulated negative."""
+    h, w = 80, 120
+    rgb = np.full((h, w, 3), 0.004, dtype=np.float32)  # near-black night scene
+    rgb[40, 60] = (300.0, 250.0, 180.0)  # tiny clipped-in-camera? no: scene highlight
+    generic = simulate(rgb, _cfg(stock=GENERIC_400))
+    remjet = simulate(rgb, _cfg(stock=REMJETFREE_800))
+    # Pigment at a point 3 px (90 um) to the right of the highlight, same for both.
+    y, x = 40, 63
+    halo_generic = generic.dye_density_ymc[y, x, 2]
+    halo_remjet = remjet.dye_density_ymc[y, x, 2]
+    # With a normal anti-halation layer there is a red-driven halo...
+    assert halo_generic > 0.0
+    # ...and removing the anti-halation underlayer makes it much stronger.
+    assert halo_remjet > 2.0 * halo_generic
+    # The same halo is visible directly in raw pixels: less red scanner light.
+    assert remjet.raw_linear[y, x, 0] < generic.raw_linear[y, x, 0]
+    # Far from the highlight there is no halo: it is not a global glow filter.
+    far_dye_generic = generic.dye_density_ymc[5, 5, 0]
+    far_dye_remjet = remjet.dye_density_ymc[5, 5, 0]
+    assert abs(float(far_dye_generic) - float(far_dye_remjet)) < 0.03
+    # The halo decays with distance from the point.
+    near = remjet.dye_density_ymc[40, 62, 2]
+    mid = remjet.dye_density_ymc[40, 66, 2]
+    far = remjet.dye_density_ymc[40, 76, 2]
+    assert near > mid > far
+    # In a blue record impulse, standard film shows no blue-driven halo:
+    rgb_b = np.full((h, w, 3), 0.004, dtype=np.float32)
+    rgb_b[40, 60] = (0.0, 0.0, 500.0)
+    std_b = simulate(rgb_b, _cfg())
+    halo_b_std = std_b.dye_density_ymc[40, 63, 0]
+    halo_b_expected_bg = std_b.dye_density_ymc[5, 5, 0]
+    assert abs(float(halo_b_std) - float(halo_b_expected_bg)) < 0.05
+
+
+def test_what_if_blue_longer_produces_crosstalk_in_the_simulated_negative():
+    h, w = 48, 72
+    rgb = np.full((h, w, 3), 0.004, dtype=np.float32)
+    rgb[24, 36] = (0.0, 0.0, 300.0)  # pure "blue" point in raw channel 2
+    std_cfg = _cfg()
+    alt_cfg = apply_what_if(std_cfg, "blue-longer")
+    std = simulate(rgb, std_cfg)
+    alt = simulate(rgb, alt_cfg)
+    assert std.manifest["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 450.0]
+    assert alt.manifest["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 700.0]
+    # Standard: blue only forms yellow dye.  What-if: the long "blue" light
+    # also exposes the red-sensitised layer (cyan dye) and creates halation.
+    y_std, y_alt = std.dye_density_ymc[24, 36], alt.dye_density_ymc[24, 36]
+    assert y_std[2] < 0.03  # no cyan dye in standard
+    assert y_alt[2] > 0.5  # strong cyan crosstalk in what-if
+    assert y_alt[2] > 0.05 * y_alt[0]
+    # The spatial halation footprint also changes.
+    assert np.sum(alt.exposure.halation) > np.sum(std.exposure.halation) + 1.0
+    # Raw negative pixels differ accordingly.
+    assert not np.allclose(std.raw_linear, alt.raw_linear)
+    # A uniform blue field: what-if blue creates a markedly different layer mix.
+    flat = np.full((12, 18, 3), (0.0, 0.0, 0.3), dtype=np.float32)
+    a = simulate(flat, std_cfg)
+    b = simulate(flat, alt_cfg)
+    assert np.mean(b.dye_density_ymc[:, :, 2]) > 0.25
+    assert np.mean(a.dye_density_ymc[:, :, 2]) < 0.03
+
+
+def test_granularity_and_fog_are_emergent_not_overlaid():
+    # Flat mid-grey: any spatial variation in dye comes only from crystal
+    # counting statistics and fog, since the input is perfectly uniform.
+    cfg = _cfg(seed=1)
+    rgb = np.full((48, 72, 3), 0.18, dtype=np.float32)
+    r1 = simulate(rgb, cfg)
+    r2 = simulate(rgb, cfg)
+    r3 = simulate(rgb, _cfg(seed=2))
+    for l_idx in range(3):
+        field = r1.dye_density_ymc[:, :, l_idx]
+        assert np.std(field) > 0.005  # real stochastic granularity
+        assert np.mean(field) > 0.3
+    assert np.array_equal(r1.raw_linear, r2.raw_linear)
+    assert not np.array_equal(r1.raw_linear, r3.raw_linear)
+    # The mean density is stable across seeds; only the micro-pattern changes.
+    assert np.mean(r1.dye_density_ymc) == pytest.approx(
+        np.mean(r3.dye_density_ymc), rel=0.03
+    )
+    # Even unexposed film develops fog grains, giving a non-flat raw baseline.
+    dark = simulate(np.zeros((24, 36, 3), dtype=np.float32), _cfg(seed=5))
+    assert np.std(dark.dye_density_ymc) > 0
+    assert np.std(dark.raw_linear) > 0
+    # Coarser / sparser crystals (finegrain100 has far more, smaller crystals)
+    # change the granularity amplitude; this is not a fixed grain overlay.
+    fine = simulate(rgb, _cfg(stock=get_stock("finegrain100"), seed=1))
+    assert (
+        abs(np.std(fine.dye_density_ymc[:, :, 0]) - np.std(r1.dye_density_ymc[:, :, 0]))
+        > 1e-4
+    )
+
+
+def test_manifest_contains_physics_audit_and_invariants():
+    res = simulate(np.full((12, 18, 3), 0.18, dtype=np.float32), _cfg())
+    m = res.manifest
+    assert m["schema"] == "film-sim.manifest.v1"
+    assert m["stock"]["name"] == "generic400"
+    assert m["simulation"]["seed"] == 0 and m["simulation"]["oversample"] == 3
+    assert m["simulation"]["inverted"] is False
+    assert m["spectral"]["direct_absorption_layer_by_rgb_channel"][2][0] > 0.5
+    assert m["spectral"]["halation_sigma_rgb_um"][0] == pytest.approx(40.0, abs=0.1)
+    assert len(m["optics"]["mean_absorbed_photons_per_um2"]) == 3
+    assert len(m["development"]["layers"]) == 3
+    layers = m["development"]["layers"]
+    for dye in ("yellow", "magenta", "cyan"):
+        assert layers[dye]["dye"] == dye
+        assert layers[dye]["expected_developed_fraction"] == pytest.approx(
+            layers[dye]["realized_developed_fraction"], rel=0.06
+        )
+    assert (
+        m["scan"]["unexposed_raw_linear_rgb"][0]
+        > m["scan"]["unexposed_raw_linear_rgb"][1]
+        > m["scan"]["unexposed_raw_linear_rgb"][2]
+    )
+    assert any("No grain texture" in line for line in m["invariants"])
+    json.dumps(m)  # fully JSON serialisable
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def tiny_scene(tmp_path):
+    rng = np.random.default_rng(0)
+    scene = (0.02 + 0.2 * rng.random((18, 27, 3))).astype(np.float32)
+    scene[6:10, 8:14] = (15.0, 8.0, 2.0)  # highlight
+    path = tmp_path / "scene.npy"
+    np.save(path, scene)
+    return path
+
+
+def test_cli_render_writes_files_and_summary(tiny_scene, tmp_path, capsys):
+    out = tmp_path / "render_out"
+    code = main(
+        [
+            "render",
+            str(tiny_scene),
+            "-o",
+            str(out),
+            "--inverted",
+            "--stem",
+            "cli",
+            "--oversample",
+            "3",
+        ]
+    )
+    assert code == 0
+    captured = capsys.readouterr()
+    summary = json.loads(captured.out)
+    assert summary["ok"] is True
+    assert summary["stock"] == "generic400"
+    assert summary["what_if"] == "standard"
+    assert summary["inverted"] is True
+    assert summary["input"]["kind"] == "scene-linear-rgb"
+    names = set(summary["files"])
+    assert {
+        "cli_raw_negative.npz",
+        "cli_negative_raw_16bit.png",
+        "cli_negative_view.png",
+        "cli_positive.png",
+        "cli_positive.npz",
+    } <= names
+    for name in names:
+        assert (out / name).exists()
+    assert (out / "cli_manifest.json").exists()
+    manifest = json.loads((out / "cli_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["cli"]["command"] == "render"
+    assert manifest["input"]["kind"] == "scene-linear-rgb"
+    assert manifest["simulation"]["inverted"] is True
+
+
+def test_cli_what_if_and_wavelength_overrides(tiny_scene, tmp_path, capsys):
+    out = tmp_path / "blue"
+    code = main(
+        [
+            "render",
+            str(tiny_scene),
+            "-o",
+            str(out),
+            "--what-if",
+            "blue-longer",
+            "--blue-wavelength-nm",
+            "690",
+            "--stock",
+            "remjetfree800",
+            "--seed",
+            "7",
+            "--stem",
+            "blue",
+        ]
+    )
+    assert code == 0
+    capsys.readouterr()
+    manifest = json.loads((out / "blue_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["stock"]["name"] == "remjetfree800"
+    assert manifest["simulation"]["what_if"] == "blue-longer"
+    assert manifest["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 690.0]
+    assert manifest["simulation"]["seed"] == 7
+    assert "blue_positive.png" not in {p.name for p in out.iterdir()}
+
+
+def test_cli_inspect_stocks_and_physics(tiny_scene, capsys):
+    assert main(["inspect", str(tiny_scene)]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert info["kind"] == "scene-linear-rgb" and info["shape"] == [18, 27, 3]
+
+    assert main(["stocks"]) == 0
+    stocks = json.loads(capsys.readouterr().out)
+    assert {s["name"] for s in stocks} == {
+        "generic400",
+        "remjetfree800",
+        "finegrain100",
+    }
+    assert all(len(s["layers"]) == 3 for s in stocks)
+
+    assert main(["physics", "--stock", "generic400", "--what-if", "blue-longer"]) == 0
+    physics = json.loads(capsys.readouterr().out)
+    assert physics["what_if"] == "blue-longer"
+    assert physics["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 700.0]
+    assert physics["spectral"]["halation_absorption_layer_by_rgb_channel"][0][2] > 0.01
+
+
+def test_cli_errors_are_reported_without_traceback(tmp_path, capsys):
+    assert (
+        main(["render", str(tmp_path / "missing.npy"), "-o", str(tmp_path / "x")]) == 2
+    )
+    err = capsys.readouterr().err
+    assert "film-sim: error:" in err
+
+    uint_scene = tmp_path / "uint.npy"
+    np.save(uint_scene, np.zeros((4, 4, 3), dtype=np.uint16))
+    assert main(["render", str(uint_scene), "-o", str(tmp_path / "x")]) == 2
+    assert "floating point" in capsys.readouterr().err
+
+    bad = tmp_path / "bad.npy"
+    arr = np.full((4, 4, 3), 0.1, dtype=np.float32)
+    arr[0, 0, 0] = np.nan
+    np.save(bad, arr)
+    assert main(["render", str(bad), "-o", str(tmp_path / "x")]) == 2
+    assert "NaN" in capsys.readouterr().err
+
+    # argparse handles invalid CLI choices itself (exit code 2, no traceback).
+    with pytest.raises(SystemExit) as exit_info:
+        main(["render", "--stock", "nope", "x"])
+    assert exit_info.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
