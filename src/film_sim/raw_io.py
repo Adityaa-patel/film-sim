@@ -396,6 +396,46 @@ def load_camera_raw(
     )
 
 
+def peek_frame_shape(path: str | Path) -> tuple[int, int]:
+    """Return (height, width) without the full RGB decode where possible."""
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix == ".npy":
+        arr = np.load(p, mmap_mode="r", allow_pickle=False)
+        return int(arr.shape[0]), int(arr.shape[1])
+    if suffix == ".npz":
+        with np.load(p, allow_pickle=False) as archive:
+            key = next((k for k in _CANONICAL_KEYS if k in archive.files), None)
+            if key is None:
+                if len(archive.files) != 1:
+                    raise ValueError(
+                        f"{p.name}: npz must contain one array or a key named one of {_CANONICAL_KEYS}"
+                    )
+                key = archive.files[0]
+            shape = archive[key].shape
+        return int(shape[0]), int(shape[1])
+    mosaic = load_camera_raw_mosaic(p)
+    return int(mosaic.mosaic.shape[0]), int(mosaic.mosaic.shape[1])
+
+
+def validate_crop(crop: tuple[int, int, int, int], shape: tuple[int, int]) -> None:
+    """Validate ``(x, y, width, height)`` against an input ``(height, width)``."""
+    h, w = shape
+    x, y, cw, ch = crop
+    if x < 0 or y < 0 or cw < 1 or ch < 1:
+        raise ValueError("crop requires X>=0, Y>=0, W>=1, H>=1")
+    if x + cw > w or y + ch > h:
+        raise ValueError(f"crop X,Y,W,H={crop} exceeds frame size {(w, h)} (W,H)")
+
+
+def apply_crop(rgb: np.ndarray, crop: tuple[int, int, int, int]) -> np.ndarray:
+    """Crop an RGB array using ``(x, y, width, height)``."""
+    h, w = rgb.shape[:2]
+    validate_crop(crop, (h, w))
+    x, y, cw, ch = crop
+    return np.ascontiguousarray(rgb[y : y + ch, x : x + cw])
+
+
 def load_raw_frame(
     path: str | Path, options: RawDecodeOptions | None = None
 ) -> RawFrame:

@@ -14,13 +14,17 @@ from .config import SimulationConfig
 from .crystals import DevelopmentResult, develop_layers
 from .optics import ExposureResult, compute_exposure, incident_photons
 from .scan import (
-    InversionResult,
-    invert_negative,
+    PositiveResult,
+    render_positive,
     scan_summary,
     scanner_density,
     scanner_raw_linear,
 )
 from .spectral import SpectralModel, build_spectral_model
+
+# Crystal development keeps several float32/float64 fields per microcell in RAM.
+WARN_MICROCELLS = 25_000_000
+MAX_MICROCELLS = 60_000_000
 
 INVARIANTS = [
     "No grain texture, noise overlay, halation LUT, bloom, glow or filter effect is applied.",
@@ -28,7 +32,7 @@ INVARIANTS = [
     "Halation is light that crossed the stack, reflected diffusely from the base/backing and was re-absorbed in the halide layers.",
     "Scene-linear raw values are never clipped, auto-exposed, auto-white-balanced, denoised, sharpened or tone-mapped.",
     "The raw negative is linear scanner transmittance through the processed dye clouds, orange mask and support.",
-    "The optional inverted positive uses one fixed print-contrast curve and one stock-level dye-unmixing matrix; it uses no per-image statistics.",
+    "The positive image uses one fixed print transform derived from the stock's neutral reference; it uses no per-image statistics.",
 ]
 
 
@@ -46,7 +50,7 @@ class SimulationResult:
     )  # (H, W, 3) float32, developed crystal areal density
     exposure: ExposureResult
     development: DevelopmentResult
-    inversion: InversionResult | None
+    positive: PositiveResult
     config: SimulationConfig
     pixel_pitch_um: float
     spectral_model: SpectralModel
@@ -112,8 +116,7 @@ def simulate(
         Scene-linear raw values.  0.18 is mid-grey; highlights may exceed 1.
     config : SimulationConfig
         Stock, spectral bands, format, exposure trim, seed and micro-lattice
-        oversampling.  The ``inverted`` flag only adds the optional positive
-        rendering; it never changes the negative physics.
+        oversampling.
     source_metadata : dict, optional
         JSON-friendly provenance for the input frame.
     """
@@ -143,13 +146,10 @@ def simulate(
 
     raw = scanner_raw_linear(development.dye_density, model)
     density = scanner_density(raw).astype(np.float32)
-
-    inversion: InversionResult | None = None
-    if config.inverted:
-        inversion = invert_negative(raw, model)
+    positive = render_positive(development.dye_density, config.stock, model)
 
     manifest: dict[str, Any] = {
-        "schema": "film-sim.manifest.v2",
+        "schema": "film-sim.manifest.v3",
         "film_sim_version": __version__,
         "created_utc": datetime.now(UTC).isoformat(),
         "conventions": {
@@ -178,7 +178,6 @@ def simulate(
             "seed": config.seed,
             "oversample": config.oversample,
             "exposure_stops": config.exposure_stops,
-            "inverted": config.inverted,
             "film_plane_photons_per_raw_unit": config.film_plane_photons_per_raw_unit,
         },
         "spectral": model.describe(),
@@ -189,20 +188,20 @@ def simulate(
         "source": to_jsonable(source_metadata or {}),
     }
 
-    if inversion is not None:
-        manifest["inversion"] = {
-            "method": "fixed print-curve inversion with stock-level dye unmixing",
-            "print_contrast": inversion.print_contrast,
-            "white_density": inversion.white_density,
-            "formula": "positive_linear = clip(complementary_dye_density / white_density, 0, 1) ** print_contrast",
-            "reference_dye_density_ymc": list(inversion.reference_dye_density_ymc),
-            "unmixing_matrix": inversion.unmixing_matrix.tolist(),
-            "positive_linear_min": float(inversion.positive_linear.min()),
-            "positive_linear_mean": float(inversion.positive_linear.mean()),
-            "positive_linear_max": float(inversion.positive_linear.max()),
-            "auto_exposure": False,
-            "auto_white_balance": False,
-        }
+    manifest["positive"] = {
+        "method": "fixed print transform from simulated dye densities",
+        "formula": "clip(complementary_dye_density / white_density_rgb, 0, 1) ** print_contrast, then saturation around Rec.709 luma",
+        "print_contrast": positive.print_contrast,
+        "mid_target": positive.mid_target,
+        "saturation": positive.saturation,
+        "neutral_calibration_dye_ymc": list(positive.calibration_dye_ymc),
+        "white_density_rgb": list(positive.white_density_rgb),
+        "linear_min": float(positive.linear.min()),
+        "linear_mean": float(positive.linear.mean()),
+        "linear_max": float(positive.linear.max()),
+        "auto_exposure": False,
+        "auto_white_balance": False,
+    }
 
     return SimulationResult(
         raw_linear=raw,
@@ -211,7 +210,7 @@ def simulate(
         developed_crystals_per_um2=development.developed_crystals_per_um2,
         exposure=exposure,
         development=development,
-        inversion=inversion,
+        positive=positive,
         config=config,
         pixel_pitch_um=pixel_pitch_um,
         spectral_model=model,

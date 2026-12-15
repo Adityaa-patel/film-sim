@@ -11,26 +11,23 @@ from math import isfinite
 from pathlib import Path
 from typing import Any
 
-import numpy as np
-
 from ._version import __version__
 from .config import SimulationConfig, SpectralConfig
 from .io import write_outputs
 from .raw_io import (
     RawDecodeOptions,
+    apply_crop,
     inspect_raw,
-    load_camera_raw_mosaic,
     load_raw_frame,
+    peek_frame_shape,
+    validate_crop,
 )
-from .simulate import simulate
+from .simulate import MAX_MICROCELLS, WARN_MICROCELLS, simulate
 from .spectral import build_spectral_model
 from .stocks import STOCKS, get_stock
 
-# Development keeps several float32/float64 fields per microcell in memory.
-# Above the warning limit a render is slow and uses GBs of RAM; above the hard
-# limit it is likely to exhaust memory, so the CLI refuses to start.
-_WARN_MICROCELLS = 25_000_000
-_MAX_MICROCELLS = 60_000_000
+_WARN_MICROCELLS = WARN_MICROCELLS
+_MAX_MICROCELLS = MAX_MICROCELLS
 
 
 def _parse_gains(text: str) -> tuple[float, float, float]:
@@ -93,9 +90,7 @@ def _add_spectral_arguments(parser: argparse.ArgumentParser) -> None:
     )
 
 
-def _build_config(
-    args: argparse.Namespace, *, inverted: bool | None = None
-) -> SimulationConfig:
+def _build_config(args: argparse.Namespace) -> SimulationConfig:
     spectral = SpectralConfig()
     if args.blue_longer:
         spectral = spectral.with_blue_longer()
@@ -116,38 +111,7 @@ def _build_config(
         oversample=int(args.oversample),
         seed=int(args.seed),
         exposure_stops=float(args.exposure_stops),
-        inverted=bool(getattr(args, "inverted", False))
-        if inverted is None
-        else bool(inverted),
     )
-
-
-def _peek_frame_shape(path: str | Path) -> tuple[int, int]:
-    """Frame size without a full decode, for the micro-lattice size check.
-
-    ``.npy`` is memory-mapped for its header; other containers are read once
-    here so an oversized render is refused before reconstruction/development.
-    """
-    p = Path(path)
-    suffix = p.suffix.lower()
-    if suffix == ".npy":
-        arr = np.load(p, mmap_mode="r", allow_pickle=False)
-        return int(arr.shape[0]), int(arr.shape[1])
-    if suffix == ".npz":
-        from .raw_io import _CANONICAL_KEYS
-
-        with np.load(p, allow_pickle=False) as archive:
-            key = next((k for k in _CANONICAL_KEYS if k in archive.files), None)
-            if key is None:
-                if len(archive.files) != 1:
-                    raise ValueError(
-                        f"{p.name}: npz must contain one array or a key named one of {_CANONICAL_KEYS}"
-                    )
-                key = archive.files[0]
-            shape = archive[key].shape
-        return int(shape[0]), int(shape[1])
-    mosaic = load_camera_raw_mosaic(p)
-    return int(mosaic.mosaic.shape[0]), int(mosaic.mosaic.shape[1])
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
@@ -157,14 +121,10 @@ def _cmd_render(args: argparse.Namespace) -> int:
         gains_rgb=args.raw_gains,
     )
     t0 = time.perf_counter()
-    full_h, full_w = _peek_frame_shape(args.input)
+    full_h, full_w = peek_frame_shape(args.input)
     if args.crop is not None:
-        crop_x, crop_y, crop_w, crop_h = args.crop
-        if crop_x + crop_w > full_w or crop_y + crop_h > full_h:
-            raise ValueError(
-                f"crop X,Y,W,H={args.crop} exceeds frame size {(full_w, full_h)} (W,H)"
-            )
-        h, w = crop_h, crop_w
+        validate_crop(args.crop, (full_h, full_w))
+        h, w = args.crop[3], args.crop[2]
     else:
         h, w = full_h, full_w
     microcells = h * w * config.oversample * config.oversample
@@ -181,10 +141,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
     frame = load_raw_frame(args.input, raw_options)
     rgb = frame.scene_linear_rgb
     if args.crop is not None:
-        crop_x, crop_y, crop_w, crop_h = args.crop
-        rgb = np.ascontiguousarray(
-            rgb[crop_y : crop_y + crop_h, crop_x : crop_x + crop_w]
-        )
+        rgb = apply_crop(rgb, args.crop)
         h, w = rgb.shape[:2]
 
     result = simulate(rgb, config, source_metadata=frame.metadata)
@@ -193,6 +150,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         result,
         args.output,
         stem=args.stem,
+        negative=args.negative,
         extra_manifest={
             "input": {
                 "path": str(Path(args.input).resolve()),
@@ -204,7 +162,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 "film_sim_version": __version__,
                 "command": "render",
                 "stock": args.stock,
-                "inverted": config.inverted,
             },
         },
     )
@@ -220,8 +177,9 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "oversample": config.oversample,
         "seed": config.seed,
         "exposure_stops": config.exposure_stops,
-        "inverted": config.inverted,
-        "negative": result.manifest["scan"],
+        "negative_preview": args.negative,
+        "positive": result.manifest["positive"],
+        "negative_scan": result.manifest["scan"],
         "files": written["files_by_name"],
     }
     print(json.dumps(summary, indent=2, sort_keys=True))
@@ -260,7 +218,7 @@ def _cmd_stocks(_args: argparse.Namespace) -> int:
 
 
 def _cmd_physics(args: argparse.Namespace) -> int:
-    config = _build_config(args, inverted=False)
+    config = _build_config(args)
     model = build_spectral_model(config.stock, config.spectral)
     payload = {
         "stock": config.stock.name,
@@ -277,10 +235,16 @@ def _cmd_physics(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from .web import serve
+
+    return serve(args.host, args.port, open_browser=not args.no_open)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="film-sim",
-        description="First-principles 35 mm colour-negative simulation: halide crystals -> dye clouds -> raw negative.",
+        description="Raw image to film-camera-style positive: halide crystals -> dye clouds -> print.",
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {__version__}"
@@ -321,9 +285,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_spectral_arguments(render)
     render.add_argument(
-        "--inverted",
+        "--negative",
         action="store_true",
-        help="also write a fixed-curve inverted positive (default: raw negative only)",
+        help="also write the raw negative PNG previews (the positive is always written)",
     )
     render.add_argument(
         "--stem", default="render", help="output file-name prefix (default: render)"
@@ -363,9 +327,21 @@ def build_parser() -> argparse.ArgumentParser:
     )
     physics.add_argument("--stock", choices=sorted(STOCKS), default="generic400")
     _add_spectral_arguments(physics)
-    physics.set_defaults(
-        func=_cmd_physics, oversample=3, seed=0, exposure_stops=0.0, inverted=False
+    physics.set_defaults(func=_cmd_physics, oversample=3, seed=0, exposure_stops=0.0)
+
+    serve_parser = sub.add_parser(
+        "serve", help="launch the local interactive UI in a browser"
     )
+    serve_parser.add_argument(
+        "--host", default="127.0.0.1", help="bind address (default: 127.0.0.1)"
+    )
+    serve_parser.add_argument(
+        "--port", type=int, default=8000, help="port (default: 8000)"
+    )
+    serve_parser.add_argument(
+        "--no-open", action="store_true", help="do not open the browser automatically"
+    )
+    serve_parser.set_defaults(func=_cmd_serve)
     return parser
 
 

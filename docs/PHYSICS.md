@@ -98,7 +98,7 @@ A_up   = [[0.00000, 0.00003, 0.00001],
 base_reflected_fraction = [0.0455, 0.0355, 0.0009]      (R, G, B)
 ```
 
-So for red-record light the returned exposure is 2.44 % of the incident band fluence and lands almost entirely in the red-sensitive layer, giving a red/orange halo once inverted. Returned light crosses the support twice (once on the way down and once on the way back up), so `support_pass = 10**(-2 * D_support)`. Raising `anti_halation_od` by one unit divides every `A_up` entry by 10; setting `anti_halation_od` to 0.02 (as in `remjetfree800`) multiplies it by roughly 3.4 relative to `generic400`.
+So for red-record light the returned exposure is 2.44 % of the incident band fluence and lands almost entirely in the red-sensitive layer, giving a red/orange halo in the positive. Returned light crosses the support twice (once on the way down and once on the way back up), so `support_pass = 10**(-2 * D_support)`. Raising `anti_halation_od` by one unit divides every `A_up` entry by 10; setting `anti_halation_od` to 0.02 (as in `remjetfree800`) multiplies it by roughly 3.4 relative to `generic400`.
 
 The lateral spread of the returned light is a normalised Gaussian whose radius follows
 
@@ -221,34 +221,35 @@ Z_c(x,y) = ∫ w(λ) R_c(λ) * 10^(−D_mask(λ)) * 10^(−Σ_d D_d(x,y) s_d(λ)
 
 `Z_c` is the raw `.npz` field `raw_scanner_linear` (transmittance, 0..1). Unexposed film gives the orange mask: approximately R 0.8124, G 0.4938, B 0.1739, i.e. status densities R 0.0902, G 0.3064, B 0.7597.
 
-The implementation loops over wavelengths and accumulates three RGB arrays, so no full spectral cube is stored. The 16-bit raw PNG quantises `Z_c` linearly (`round(65535 * Z_c)`) with no gamma. The 8-bit negative-view PNG applies the sRGB transfer function only as a display convenience.
+The implementation loops over wavelengths and accumulates three RGB arrays, so no full spectral cube is stored. When `--negative` is requested, the 16-bit raw PNG quantises `Z_c` linearly (`round(65535 * Z_c)`) with no gamma, and the 8-bit negative-view PNG applies the sRGB transfer function only as a display convenience.
 
-## 6. Fixed inversion (optional positive)
+## 6. Positive print
 
-The scanner density is `D_sc,c = −log10 Z_c`, and `D_min,sc` is the same for unexposed film. Above-mask scanner density change is `ΔD_sc = D_sc − D_min,sc`.
+The primary output is rendered from the simulated dye densities `D_Y, D_M, D_C`, using the same fixed print calibration for every image. Complementary mapping sends cyan to red, magenta to green and yellow to blue.
 
-The first-order crosstalk matrix between scanner status density and layer dye density is
-
-```
-M[c,d] = weighted mean of s_d(λ) under weight w(λ) R_c(λ) 10^(−D_mask(λ)) 10^(−Σ_j D_ref,j s_j(λ))
-```
-
-with fixed reference `D_ref = (0.4, 0.4, 0.4)` µm-independent decadic density. For `generic400`:
+The mid-grey white point comes from the stock model. For a neutral raw exposure of 0.18, using the ISO exposure scale without any exposure trim,
 
 ```
-M (rows scanner R,G,B; columns dye Y,M,C) =
- [[0.002, 0.034, 0.409],
-  [0.030, 0.542, 0.138],
-  [0.551, 0.150, 0.055]]
+K0 = (78 / ISO) * 4090
+E_abs,l = 0.18 * K0 * (Σ_c A_down[l,c] + Σ_c A_up[l,c])
+D_ref,l = expected_dye_density(E_abs,l, stock, layer l)
 ```
 
-The inverse (pseudo-inverse) estimates dye densities `d = pinv(M) ΔD_sc`, clipped at 0. Complementary dyes drive print channels: `e = [d_C, d_M, d_Y]`. The fixed print curve is
+The neutral RGB density vector is `D_ref,rgb = (D_ref,C, D_ref,M, D_ref,Y)`. With `print_contrast = 1.25` and `mid_target = 0.18`, the channel white points are
 
 ```
-V_c = clip(e_c / 2.4, 0, 1)^1.25
+white_rgb = D_ref,rgb / mid_target^(1 / print_contrast)
+print_rgb = clip(D_rgb / white_rgb, 0, 1) ** print_contrast
 ```
 
-with no per-image constants. `V` is linear display light; `positive.png` encodes it with sRGB OETF to 16 bits. The approximation compresses high densities because `M` is evaluated only at the reference density and the scanner response is nonlinear at high dye loading; low and mid densities are close to the ground-truth layer densities. The manifest's `inversion` block records the matrix and constants.
+A mild chroma step around Rec.709 luminance produces the final linear positive:
+
+```
+Y = 0.2126 R + 0.7152 G + 0.0722 B
+V = clip(Y + saturation * (print_rgb - Y), 0, 1)
+```
+
+with `saturation = 1.2`. The transform is pointwise: no histogram, auto exposure or per-image constants. `<stem>_positive.png` encodes `V` with the sRGB OETF to 16 bits. The manifest's `positive` block records the neutral calibration, white points, contrast and saturation. The raw scanner data and optional negative preview remain available for inspection, but no scanner inversion is used for the primary image.
 
 ## 7. Blue-longer preset
 
@@ -284,7 +285,7 @@ Effects from the same transport equations:
 ## 8. Numerical choices and performance
 
 * Micro-lattice oversampling 3..8 (default 3). For a 1500 × 1000 frame at 24 µm pitch with oversampling 3, microcells are 8 µm, area 64 µm², giving 15 million microcells per layer and ~100–800 crystals per microcell in `generic400`. A render takes roughly 25–30 s and peak memory of a few GB on the development machine.
-* The RNG is `numpy.random.default_rng(seed)`. Layers, then populations, are consumed in fixed order. The same seed yields bit-identical results for a fixed input/config; changing only `--inverted` does not touch the negative RNG stream.
+* The RNG is `numpy.random.default_rng(seed)`. Layers, then populations, are consumed in fixed order. The same seed yields bit-identical results for a fixed input/config; whether `--negative` is set does not change the simulation.
 * Downsampling is exact block averaging because oversampling is an integer per axis.
 * `--exposure-stops` scales incident photon exposure linearly in stops (multiplicative in photons). It is the only global exposure control.
 
@@ -295,7 +296,7 @@ Effects from the same transport equations:
 * The crystal field is a thinned Poisson point process on a lattice; it does not simulate individual crystal growth, ripening, tabular grains, sensitization dye adsorption or reciprocity failure. All-or-nothing development uses a fixed multi-hit threshold per population.
 * No chemical diffusion beyond Gaussian dye-cloud blur, no adjacency/inhibition, no DIR-coupler or interimage effects, no tanning, no swell/curl, no drying marks.
 * No lens, shutter, dust, scratches, light leaks, scanner flare or camera colour processing. Scene input is assumed to be the light falling on the film.
-* The positive inverter is fixed and approximate, as described in §6.
+* The positive is a fixed print transform, as described in §6, not a calibrated product profile.
 * The demo scene is stylised vector art authored in linear RGB; the bright discs and glows in the input are part of the depicted light sources and lens-visible emission, not film halation. Film halation is the extra returned-light component computed in §3.4.
 
-See the manifest inside any raw `.npz` for the exact parameter values and audit matrices used for that render.
+See the manifest inside any film-data `.npz` for the exact parameter values and audit matrices used for that render.

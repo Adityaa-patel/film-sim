@@ -368,7 +368,6 @@ class SimulationConfig:
     exposure_stops: float = 0.0
     oversample: int = 3
     seed: int = 0
-    inverted: bool = False
 
     def __post_init__(self) -> None:
         _require(

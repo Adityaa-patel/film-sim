@@ -42,21 +42,19 @@ def test_geometry_is_reported_as_35mm():
     assert res.raw_linear.dtype == np.float32
 
 
-def test_inverted_flag_does_not_change_the_negative_physics():
+def test_simulation_always_returns_positive_and_negative_data():
     rng = np.random.default_rng(0)
     rgb = rng.random((24, 36, 3)).astype(np.float32) * 0.4
     rgb[8, 18] = (20.0, 15.0, 10.0)
-    neg = simulate(rgb, _cfg(seed=9, inverted=False))
-    both = simulate(rgb, _cfg(seed=9, inverted=True))
-    assert neg.inversion is None and both.inversion is not None
-    assert np.array_equal(neg.raw_linear, both.raw_linear)
-    assert np.array_equal(neg.dye_density_ymc, both.dye_density_ymc)
-    assert np.array_equal(
-        neg.developed_crystals_per_um2, both.developed_crystals_per_um2
-    )
-    assert np.array_equal(neg.exposure.total, both.exposure.total)
-    assert "inversion" not in neg.manifest and "inversion" in both.manifest
-    assert both.manifest["simulation"]["inverted"] is True
+    first = simulate(rgb, _cfg(seed=9))
+    second = simulate(rgb, _cfg(seed=9))
+    assert first.positive.linear.shape == rgb.shape
+    assert np.array_equal(first.positive.linear, second.positive.linear)
+    assert np.array_equal(first.raw_linear, second.raw_linear)
+    assert first.raw_linear.shape == rgb.shape
+    assert "positive" in first.manifest
+    assert "inversion" not in first.manifest
+    assert "inverted" not in first.manifest["simulation"]
 
 
 def test_raw_negative_tones_colours_and_positive_order():
@@ -73,7 +71,7 @@ def test_raw_negative_tones_colours_and_positive_order():
     rgb = np.zeros((24, 72, 3), dtype=np.float32)
     for i, c in enumerate(colours):
         rgb[:, i * 12 : (i + 1) * 12] = c
-    res = simulate(rgb, _cfg(inverted=True))
+    res = simulate(rgb, _cfg())
     raw = res.raw_linear
     centre = [raw[12, i * 12 + 6] for i in range(6)]
     black, mid, white = centre[0], centre[1], centre[2]
@@ -87,8 +85,8 @@ def test_raw_negative_tones_colours_and_positive_order():
     assert np.argmax(red_dye) == 2 and red_dye[2] > 1.2
     assert np.argmax(green_dye) == 1 and green_dye[1] > 1.2
     assert np.argmax(blue_dye) == 0 and blue_dye[0] > 1.2
-    # Inverted positive recovers the scene hues.
-    pos = res.inversion.positive_linear
+    # Fixed print transform recovers the scene hues.
+    pos = res.positive.linear
     p_red, p_green, p_blue = (
         pos[12, 3 * 12 + 6],
         pos[12, 4 * 12 + 6],
@@ -100,7 +98,7 @@ def test_raw_negative_tones_colours_and_positive_order():
     # Clear ordering in the positive: black < mid < white.
     assert np.all(pos[12, 0 * 12 + 6] < 0.02)
     assert 0.1 < np.mean(pos[12, 1 * 12 + 6]) < 0.35
-    assert np.all(pos[12, 2 * 12 + 6] > 0.45)
+    assert np.all(pos[12, 2 * 12 + 6] > 0.6)
 
 
 def test_halation_halo_emerges_from_base_reflection():
@@ -200,10 +198,13 @@ def test_granularity_and_fog_are_emergent_not_overlaid():
 def test_manifest_contains_physics_audit_and_invariants():
     res = simulate(np.full((12, 18, 3), 0.18, dtype=np.float32), _cfg())
     m = res.manifest
-    assert m["schema"] == "film-sim.manifest.v2"
+    assert m["schema"] == "film-sim.manifest.v3"
     assert m["stock"]["name"] == "generic400"
     assert m["simulation"]["seed"] == 0 and m["simulation"]["oversample"] == 3
-    assert m["simulation"]["inverted"] is False
+    assert "inverted" not in m["simulation"]
+    assert m["positive"]["mid_target"] == pytest.approx(0.18)
+    assert m["positive"]["print_contrast"] == pytest.approx(1.25)
+    assert res.positive.linear.shape == (12, 18, 3)
     assert m["spectral"]["direct_absorption_layer_by_rgb_channel"][2][0] > 0.5
     assert m["spectral"]["halation_sigma_rgb_um"][0] == pytest.approx(40.0, abs=0.1)
     assert len(m["optics"]["mean_absorbed_photons_per_um2"]) == 3
@@ -246,7 +247,6 @@ def test_cli_render_writes_files_and_summary(tiny_scene, tmp_path, capsys):
             str(tiny_scene),
             "-o",
             str(out),
-            "--inverted",
             "--stem",
             "cli",
             "--oversample",
@@ -260,24 +260,47 @@ def test_cli_render_writes_files_and_summary(tiny_scene, tmp_path, capsys):
     assert summary["stock"] == "generic400"
     assert summary["record_centers_rgb_nm"] == [650.0, 550.0, 450.0]
     assert "what_if" not in summary
-    assert summary["inverted"] is True
+    assert summary["negative_preview"] is False
+    assert "inverted" not in summary
     assert summary["input"]["kind"] == "scene-linear-rgb"
     names = set(summary["files"])
-    assert {
-        "cli_raw_negative.npz",
-        "cli_negative_raw_16bit.png",
-        "cli_negative_view.png",
-        "cli_positive.png",
-        "cli_positive.npz",
-    } <= names
+    assert names == {"cli_positive.png", "cli_film_data.npz"}
     for name in names:
         assert (out / name).exists()
+    assert not (out / "cli_negative_view.png").exists()
     assert (out / "cli_manifest.json").exists()
     manifest = json.loads((out / "cli_manifest.json").read_text(encoding="utf-8"))
     assert manifest["cli"]["command"] == "render"
     assert manifest["input"]["kind"] == "scene-linear-rgb"
     assert manifest["input"]["crop_xywh"] is None
-    assert manifest["simulation"]["inverted"] is True
+    assert manifest["outputs"]["negative_preview"] is False
+    assert "inverted" not in manifest["simulation"]
+    assert "positive" in manifest
+
+    # The negative is an optional extra, not the primary output.
+    out_neg = tmp_path / "render_negative"
+    assert (
+        main(
+            [
+                "render",
+                str(tiny_scene),
+                "-o",
+                str(out_neg),
+                "--negative",
+                "--stem",
+                "cli",
+            ]
+        )
+        == 0
+    )
+    neg_summary = json.loads(capsys.readouterr().out)
+    assert neg_summary["negative_preview"] is True
+    assert {
+        "cli_negative_raw_16bit.png",
+        "cli_negative_view.png",
+        "cli_positive.png",
+        "cli_film_data.npz",
+    } <= set(neg_summary["files"])
 
 
 def test_cli_crop(tiny_scene, tmp_path, capsys):
@@ -351,7 +374,8 @@ def test_cli_blue_longer_and_wavelength_overrides(tiny_scene, tmp_path, capsys):
     # Explicit wavelength overrides the --blue-longer preset of 700 nm.
     assert manifest["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 690.0]
     assert manifest["simulation"]["seed"] == 7
-    assert "blue_positive.png" not in {p.name for p in out.iterdir()}
+    assert "blue_positive.png" in {p.name for p in out.iterdir()}
+    assert "blue_negative_view.png" not in {p.name for p in out.iterdir()}
 
     # Preset alone gives 700 nm.
     out2 = tmp_path / "blue700"

@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "film-sim"
-version = "0.2.0"
-description = "First-principles 35 mm colour-negative film simulator: silver-halide crystals, dye clouds and raw scans."
+version = "0.3.0"
+description = "Raw image to film-camera-style positive through a physical 35 mm silver-halide film model."
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -42,6 +42,9 @@ film-sim = "film_sim.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+film_sim = ["web/*.html", "web/*.js", "web/*.css"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

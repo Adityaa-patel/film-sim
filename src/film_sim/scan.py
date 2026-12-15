@@ -1,15 +1,15 @@
-"""Physical negative scanning, dye unmixing and fixed inversion.
+"""Negative scanning and fixed positive rendering.
 
-The "raw scan" is the light actually transmitted by the processed film:
-Beer-Lambert attenuation by yellow, magenta and cyan dye clouds plus the
-support/orange mask, integrated against a 5500 K scanner illuminant and three
-broadband R/G/B responses.  Nothing is normalised per image, white-balanced
-from image statistics, sharpened or denoised.
+The scanner measures light transmitted by the processed negative: Beer-Lambert
+attenuation by yellow, magenta and cyan dye clouds plus the support/orange
+mask, integrated against a 5500 K illuminant and three broadband R/G/B
+responses.  That raw negative data is kept per pixel.
 
-The optional positive rendering uses a fixed print-curve inversion:
-scanner densities are converted to dye status densities with a single
-stock-level crosstalk matrix, the complementary dyes drive the R/G/B print
-densities, and a fixed curve returns linear light.
+The primary positive image is rendered from the simulated dye densities with a
+fixed print transform: complementary dye mapping (C->R, M->G, B->Y), a neutral
+mid-grey calibration derived from the stock at 0.18 raw, a print contrast curve
+and a mild saturation step.  All constants are fixed per stock/spectrum; no
+image statistics enter.
 """
 
 from __future__ import annotations
@@ -18,20 +18,25 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .config import FilmStock
+from .crystals import expected_dye_density
 from .spectral import SpectralModel
 
 LN10 = float(np.log(10.0))
 _TINY = 1e-12
+_LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float64)
 
 
 @dataclass(frozen=True)
-class InversionResult:
-    positive_linear: np.ndarray
-    estimated_dye_density: np.ndarray
-    unmixing_matrix: np.ndarray
-    reference_dye_density_ymc: tuple[float, float, float]
+class PositiveResult:
+    """Primary positive rendering and the fixed calibration used for it."""
+
+    linear: np.ndarray
+    calibration_dye_ymc: tuple[float, float, float]
+    white_density_rgb: tuple[float, float, float]
     print_contrast: float
-    white_density: float
+    mid_target: float
+    saturation: float
 
 
 def _scanner_kernel(model: SpectralModel) -> np.ndarray:
@@ -90,37 +95,94 @@ def scanner_density(raw_linear: np.ndarray) -> np.ndarray:
     return -np.log10(np.maximum(np.asarray(raw_linear, dtype=np.float64), _TINY))
 
 
-def scanner_crosstalk_matrix(
-    model: SpectralModel,
-    reference_dye_density_ymc: tuple[float, float, float] = (0.4, 0.4, 0.4),
-) -> np.ndarray:
-    """3x3 derivative of scanner status density (R,G,B) w.r.t. dye density (Y,M,C).
-
-    Evaluated under the scanner weights at a fixed reference dye density.  Row
-    c gives how one unit of each dye adds to scanner channel c.  The diagonal
-    (yellow->blue, magenta->green, cyan->red) dominates; off-diagonal terms are
-    the dyes' unwanted absorptions and are corrected by the fixed inverter.
-    """
-    ref = np.asarray(reference_dye_density_ymc, dtype=np.float64)
-    if ref.shape != (3,):
-        raise ValueError("reference dye density must have three values (Y, M, C)")
-    kernel = _scanner_kernel(model)  # (3, L)
-    spectra = model.dye_spectra
-    ten_ref = 10.0 ** (
-        -(ref[0] * spectra[0] + ref[1] * spectra[1] + ref[2] * spectra[2])
-    )
-    weighted = kernel * ten_ref[None, :]  # (3, L)
-    denom = np.sum(weighted, axis=1)  # (3,)
-    matrix = np.empty((3, 3), dtype=np.float64)
-    for c in range(3):
-        for d in range(3):
-            matrix[c, d] = np.sum(weighted[c] * spectra[d]) / denom[c]
-    return matrix
-
-
 def unexposed_status_density(model: SpectralModel) -> np.ndarray:
-    """Status density of unexposed film; subtracted before dye unmixing."""
-    return -np.log10(np.clip(unexposed_raw_linear(model), _TINY, 1.0))
+    """Status density of unexposed film (support + orange mask)."""
+    return -np.log10(np.clip(unexposed_raw_linear(model), _TINY, None))
+
+
+def neutral_reference_dye_density(
+    stock: FilmStock,
+    model: SpectralModel,
+    reference_raw: float = 0.18,
+) -> tuple[float, float, float]:
+    """Noiseless dye density (Y, M, C) for a neutral raw patch at mid-grey.
+
+    Uses the stock's ISO exposure scale without any exposure trim so the
+    positive calibration stays fixed when `--exposure-stops` changes.
+    """
+    if not np.isfinite(reference_raw) or reference_raw <= 0:
+        raise ValueError("reference_raw must be finite and > 0")
+    k0 = (78.0 / stock.iso) * 4090.0
+    values: list[float] = []
+    for layer_index in range(3):
+        fraction = float(
+            np.sum(model.direct_absorption[layer_index])
+            + np.sum(model.halation_absorption[layer_index])
+        )
+        absorbed = reference_raw * k0 * fraction
+        values.append(float(expected_dye_density(absorbed, stock, layer_index)))
+    return (values[0], values[1], values[2])
+
+
+def render_positive(
+    dye_density_ymc: np.ndarray,
+    stock: FilmStock,
+    model: SpectralModel,
+    *,
+    print_contrast: float = 1.25,
+    mid_target: float = 0.18,
+    saturation: float = 1.2,
+    reference_raw: float = 0.18,
+) -> PositiveResult:
+    """Render the primary positive image from the simulated dye densities.
+
+    The transform is fixed for a given stock and spectrum:
+
+    * Complementary mapping: cyan -> red, magenta -> green, yellow -> blue.
+    * Per-channel white point from the noiseless neutral mid-grey reference,
+      so neutral scene areas stay neutral instead of picking up the film
+      layers' small speed differences.
+    * Print contrast: ``clip(dye / white, 0, 1) ** print_contrast``.
+    * Mild chroma scaling around Rec.709 luminance (``saturation``).
+
+    No per-image statistics, histograms or auto-exposure are used.
+    """
+    d = np.asarray(dye_density_ymc, dtype=np.float64)
+    if d.ndim != 3 or d.shape[2] != 3:
+        raise ValueError(f"dye density must have shape (H, W, 3); got {d.shape}")
+    if not np.all(np.isfinite(d)) or np.any(d < 0):
+        raise ValueError("dye density must be finite and non-negative")
+    params = (print_contrast, mid_target, saturation, reference_raw)
+    if not all(np.isfinite(v) for v in params):
+        raise ValueError("positive rendering parameters must be finite")
+    if print_contrast <= 0 or not (0 < mid_target < 1) or saturation < 0:
+        raise ValueError(
+            "require print_contrast > 0, 0 < mid_target < 1 and saturation >= 0"
+        )
+
+    mid_ymc = neutral_reference_dye_density(stock, model, reference_raw)
+    if any(v <= 0 for v in mid_ymc):
+        raise ValueError("neutral reference dye densities must be > 0")
+    mid_rgb = (mid_ymc[2], mid_ymc[1], mid_ymc[0])  # C, M, Y -> R, G, B
+    scale = mid_target ** (1.0 / print_contrast)
+    white_rgb = tuple(v / scale for v in mid_rgb)
+
+    # Dye order is Y, M, C; positive channels are R<-C, G<-M, B<-Y.
+    rgb = np.clip(d[:, :, [2, 1, 0]] / np.asarray(white_rgb), 0.0, 1.0)
+    rgb = np.power(rgb, print_contrast)
+    luma = rgb @ _LUMA
+    positive = np.clip(
+        luma[:, :, None] + saturation * (rgb - luma[:, :, None]), 0.0, 1.0
+    )
+
+    return PositiveResult(
+        linear=positive,
+        calibration_dye_ymc=mid_ymc,
+        white_density_rgb=(white_rgb[0], white_rgb[1], white_rgb[2]),
+        print_contrast=float(print_contrast),
+        mid_target=float(mid_target),
+        saturation=float(saturation),
+    )
 
 
 def srgb_oetf(linear: np.ndarray) -> np.ndarray:
@@ -144,63 +206,6 @@ def linear_to_uint16(linear: np.ndarray) -> np.ndarray:
     """Clamp linear transmittance to [0, 1] and quantise to 16 bits without gamma."""
     x = np.clip(np.asarray(linear, dtype=np.float64), 0.0, 1.0)
     return np.round(x * 65535.0).astype(np.uint16)
-
-
-def invert_negative(
-    raw_linear: np.ndarray,
-    model: SpectralModel,
-    *,
-    print_contrast: float = 1.25,
-    white_density: float = 2.4,
-    reference_dye_density_ymc: tuple[float, float, float] = (0.4, 0.4, 0.4),
-) -> InversionResult:
-    """Fixed, image-independent negative-to-positive inversion.
-
-    Steps: subtract the stock's unexposed status density, unmix the three dye
-    status densities with one 3x3 matrix, map cyan/magenta/yellow densities to
-    red/green/blue print density, and apply the fixed print curve
-
-        V_c = clip(e_c / D_white, 0, 1) ** print_contrast,
-
-    where ``e_c`` is the estimated complementary dye density.  With the
-    defaults, mid-grey (negative dye density ~0.67) maps to ~0.2 linear and
-    paper white is reached at D_white = 2.4.  The curve and matrix are fixed
-    constants shared by every pixel and image, so no image statistics enter.
-    """
-    raw = np.asarray(raw_linear, dtype=np.float64)
-    if raw.ndim != 3 or raw.shape[2] != 3:
-        raise ValueError(f"raw scan must have shape (H, W, 3); got {raw.shape}")
-    if not np.all(np.isfinite(raw)) or np.any(raw < 0):
-        raise ValueError("raw scan must be finite and non-negative")
-    if (
-        not np.isfinite(print_contrast)
-        or not np.isfinite(white_density)
-        or print_contrast <= 0
-        or white_density <= 0
-    ):
-        raise ValueError("print_contrast and white_density must be finite and > 0")
-
-    matrix = scanner_crosstalk_matrix(model, reference_dye_density_ymc)
-    inverse = np.linalg.pinv(matrix)
-    d_min = unexposed_status_density(model)
-    delta_d = scanner_density(raw) - d_min[None, None, :]
-    dye_estimate = np.einsum("...c,dc->...d", delta_d, inverse)
-    dye_estimate = np.maximum(dye_estimate, 0.0)
-
-    # Dye order in the negative is Y, M, C; print channels are R<-C, G<-M, B<-Y.
-    print_density = dye_estimate[:, :, [2, 1, 0]]
-    positive = np.power(
-        np.clip(print_density / white_density, 0.0, 1.0), print_contrast
-    )
-
-    return InversionResult(
-        positive_linear=positive,
-        estimated_dye_density=dye_estimate,
-        unmixing_matrix=inverse,
-        reference_dye_density_ymc=reference_dye_density_ymc,
-        print_contrast=float(print_contrast),
-        white_density=float(white_density),
-    )
 
 
 def scan_summary(raw_linear: np.ndarray, model: SpectralModel) -> dict[str, object]:

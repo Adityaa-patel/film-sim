@@ -1,4 +1,4 @@
-"""Scanner physics, fixed negative inversion, PNG encoding and raw outputs."""
+"""Scanner physics, positive rendering, PNG encoding and raw outputs."""
 
 from __future__ import annotations
 
@@ -6,17 +6,21 @@ import hashlib
 import json
 import struct
 import zlib
-from dataclasses import replace
 
 import numpy as np
 import pytest
 
 from film_sim import SimulationConfig, get_stock, simulate
-from film_sim.io import load_raw_negative, write_outputs, write_png_rgb
+from film_sim.io import (
+    load_film_data,
+    negative_view_uint8,
+    positive_uint16,
+    write_outputs,
+    write_png_rgb,
+)
 from film_sim.scan import (
-    invert_negative,
-    linear_to_uint16,
-    scanner_crosstalk_matrix,
+    neutral_reference_dye_density,
+    render_positive,
     scanner_density,
     scanner_raw_linear,
     srgb_eotf,
@@ -27,9 +31,8 @@ from film_sim.scan import (
 )
 from film_sim.spectral import build_spectral_model
 
-MODEL = build_spectral_model(
-    get_stock("generic400"), SimulationConfig(stock=get_stock("generic400")).spectral
-)
+STOCK = get_stock("generic400")
+MODEL = build_spectral_model(STOCK, SimulationConfig(stock=STOCK).spectral)
 
 
 def _uniform_density(
@@ -70,12 +73,16 @@ def _decode_png(path) -> tuple[tuple[int, ...], np.ndarray]:
     return ihdr, np.frombuffer(b"".join(rows), dtype=dtype).reshape(h, w, 3)
 
 
+# ---------------------------------------------------------------------------
+# Negative scan
+# ---------------------------------------------------------------------------
+
+
 def test_unexposed_processed_film_is_orange_and_matches_reference():
     raw = np.zeros((4, 4, 3), dtype=np.float32)
     out = scanner_raw_linear(raw, MODEL)
     reference = unexposed_raw_linear(MODEL)
     assert np.allclose(out, reference[None, None, :], atol=1e-6)
-    # Orange mask: red transmits most, green less, blue least.
     assert reference[0] > reference[1] > reference[2]
     assert 0.75 < reference[0] < 0.87
     assert 0.4 < reference[1] < 0.6
@@ -88,108 +95,98 @@ def test_unexposed_processed_film_is_orange_and_matches_reference():
 def test_dye_channels_absorb_their_complementary_scanner_light():
     raw0 = scanner_raw_linear(_uniform_density(0, 0, 0), MODEL).mean(axis=(0, 1))
     cases = {
-        "yellow": (1.0, 0.0, 0.0, 2),  # mainly reduces scanner B
-        "magenta": (0.0, 1.0, 0.0, 1),  # mainly reduces scanner G
-        "cyan": (0.0, 0.0, 1.0, 0),  # mainly reduces scanner R
+        "yellow": (1.0, 0.0, 0.0, 2),
+        "magenta": (0.0, 1.0, 0.0, 1),
+        "cyan": (0.0, 0.0, 1.0, 0),
     }
     for name, (y, m, c, channel) in cases.items():
         raw = scanner_raw_linear(_uniform_density(y, m, c), MODEL).mean(axis=(0, 1))
         drop = raw0 - raw
         assert drop[channel] > 0.5 * np.sum(drop), name
         assert drop[channel] == max(drop), name
-        # More density transmits less light in every channel.
         raw_more = scanner_raw_linear(
             _uniform_density(2 * y, 2 * m, 2 * c), MODEL
         ).mean(axis=(0, 1))
         assert np.all(raw_more < raw)
 
 
-def test_scanner_crosstalk_matrix_and_inversion_are_well_formed():
-    mtx = scanner_crosstalk_matrix(MODEL)
-    assert mtx.shape == (3, 3)
-    assert np.all(mtx > 0)
-    # Diagonal terms (yellow->B, magenta->G, cyan->R) dominate.
-    diag = mtx[np.arange(3), [2, 1, 0]]
-    assert np.argmax(mtx, axis=1).tolist() == [2, 1, 0]
-    assert np.all(diag > 0.35)
-    for row in range(3):
-        off = np.delete(mtx[row], [2, 1, 0][row])
-        assert diag[row] > 1.5 * np.max(off)
-    inverse = np.linalg.pinv(mtx)
-    assert np.allclose(mtx @ inverse, np.eye(3), atol=1e-9)
+def test_scanner_density_clips_underflow_only():
+    assert scanner_density(np.array([2.0, 0.0]))[0] == pytest.approx(-np.log10(2.0))
+    assert np.isfinite(scanner_density(np.array([0.0]))[0])
     with pytest.raises(ValueError):
         scanner_raw_linear(np.ones((2, 2, 3), dtype=np.float32) * -1, MODEL)
     with pytest.raises(ValueError):
         scanner_raw_linear(np.ones((2, 2), dtype=np.float32), MODEL)
 
 
-def test_fixed_inversion_maps_dye_density_to_positive_order():
-    # Tiles encoded as negative dye densities (Y, M, C): bright scene = high density.
-    tiles = np.array(
+# ---------------------------------------------------------------------------
+# Primary positive
+# ---------------------------------------------------------------------------
+
+
+def test_positive_neutral_calibration_maps_mid_grey_to_mid_grey():
+    mid_ymc = neutral_reference_dye_density(STOCK, MODEL)
+    dye = np.empty((5, 7, 3), dtype=np.float32)
+    dye[:] = mid_ymc
+    positive = render_positive(dye, STOCK, MODEL)
+    assert np.allclose(positive.linear, positive.mid_target, atol=1e-6)
+    assert positive.calibration_dye_ymc == pytest.approx(mid_ymc)
+    # White point is above mid-grey density, leaving highlight headroom.
+    assert all(w > max(mid_ymc) * 2 for w in positive.white_density_rgb)
+    # Pointwise transform: no image statistics.
+    mixed = np.zeros((20, 30, 3), dtype=np.float32)
+    mixed[:] = (0.02, 0.6, 0.1)
+    mixed[8:13, 12:19] = mid_ymc
+    embedded = render_positive(mixed, STOCK, MODEL).linear[8:13, 12:19]
+    assert np.allclose(embedded, positive.linear, atol=1e-6)
+
+
+def test_positive_recovers_colour_order_from_dye_density():
+    mid = np.array(neutral_reference_dye_density(STOCK, MODEL))
+    # Tiles are dye densities in Y, M, C order.
+    tiles = np.stack(
         [
-            [0.0, 0.0, 0.0],  # black
-            [0.70, 0.70, 0.70],  # neutral mid-grey
-            [2.20, 2.20, 2.20],  # white
-            [0.05, 0.05, 1.40],  # red scene (strong cyan dye)
-            [0.05, 1.40, 0.05],  # green scene (strong magenta dye)
-            [1.40, 0.05, 0.05],  # blue scene (strong yellow dye)
-        ],
-        dtype=np.float32,
-    )
-    size = 8
-    pigment = np.zeros((size, len(tiles) * size, 3), dtype=np.float32)
-    for i, t in enumerate(tiles):
-        pigment[:, i * size : (i + 1) * size, :] = t
-    raw = scanner_raw_linear(pigment, MODEL)
-    inv = invert_negative(raw, MODEL)
-    pos = inv.positive_linear
-    means = [
-        pos[:, i * size : (i + 1) * size, :].mean(axis=(0, 1))
-        for i in range(len(tiles))
-    ]
-    black, mid, white, red, green, blue = means
-    # Monotonic tone: black < mid < white.
-    assert np.all(black < 0.02)
-    assert 0.10 < np.mean(mid) < 0.35
-    assert np.all(white > 0.45)
-    assert np.all(white > mid) and np.all(mid > black)
-    # Complementary colour recovery (channels are R, G, B).
+            np.array([0.0, 0.0, 0.0]),  # black
+            mid,  # neutral mid-grey
+            np.array([2.2, 2.2, 2.2]),  # white
+            np.array([0.05, 0.05, 1.6]),  # red scene: cyan dye
+            np.array([0.05, 1.6, 0.05]),  # green scene: magenta dye
+            np.array([1.6, 0.05, 0.05]),  # blue scene: yellow dye
+        ]
+    ).astype(np.float32)
+    size = 6
+    dye = np.zeros((8, len(tiles) * size, 3), dtype=np.float32)
+    for i, tile in enumerate(tiles):
+        dye[:, i * size : (i + 1) * size, :] = tile
+    pos = render_positive(dye, STOCK, MODEL).linear
+    means = [pos[:, i * size : (i + 1) * size, :].mean(axis=(0, 1)) for i in range(6)]
+    black, mid_grey, white, red, green, blue = means
+    assert np.all(black < 0.01)
+    assert np.allclose(mid_grey, 0.18, atol=0.02)
+    assert np.all(white > 0.65)
+    assert np.all(white > mid_grey) and np.all(mid_grey > black)
     assert red[0] > 1.8 * max(red[1], red[2])
     assert green[1] > 1.8 * max(green[0], green[2])
     assert blue[2] > 1.8 * max(blue[0], blue[1])
-    # Estimated dye densities are non-negative and close to input away from gamut edges.
-    assert np.all(inv.estimated_dye_density >= 0)
-    assert np.allclose(inv.estimated_dye_density[0, 0], tiles[0], atol=0.03)
-    # The one-step linear dye unmixing is accurate at low/mid density and
-    # compresses high densities; the positive remains correctly ordered.
-    assert np.allclose(inv.estimated_dye_density[0, 2 * size], tiles[2], atol=0.7)
-    assert np.all(inv.estimated_dye_density[0, 2 * size] > 1.3)
-    assert inv.print_contrast == 1.25 and inv.white_density == 2.4
-    assert pos.dtype == np.float64 and pos.min() >= 0.0 and pos.max() <= 1.0
 
 
-def test_inversion_uses_no_image_statistics():
-    model = MODEL
-    patch = _uniform_density(0.7, 0.7, 0.7, 4, 4)
-    raw_patch = scanner_raw_linear(patch, model)
-    # Same patch beside a black region or beside a very bright region.
-    dark_ctx = np.concatenate(
-        [np.zeros((4, 4, 3), dtype=np.float32), patch + 0.0], axis=1
-    )
-    # Make the two halves separately: left = zeros, right = patch values.
-    for i in range(4):
-        for j in range(3):
-            dark_ctx[:, i, j] = 0.0
-            dark_ctx[:, 4 + i, j] = patch[0, 0, j]
-    bright_ctx = np.concatenate(
-        [np.full((4, 4, 3), 3.0, dtype=np.float32), patch], axis=1
-    )
-    p1 = invert_negative(scanner_raw_linear(dark_ctx, model), model).positive_linear
-    p2 = invert_negative(scanner_raw_linear(bright_ctx, model), model).positive_linear
-    assert np.allclose(p1[:, 4:, :], p2[:, 4:, :], atol=1e-12)
-    # And the isolated patch gives the same answer again.
-    p3 = invert_negative(raw_patch, model).positive_linear
-    assert np.allclose(p1[:, 4:, :], p3, atol=1e-12)
+def test_positive_rejects_invalid_input_and_parameters():
+    good = np.full((4, 4, 3), 0.5, dtype=np.float32)
+    bad = good.copy()
+    bad[0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        render_positive(bad, STOCK, MODEL)
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        render_positive(-good, STOCK, MODEL)
+    with pytest.raises(ValueError):
+        render_positive(good, STOCK, MODEL, print_contrast=float("nan"))
+    with pytest.raises(ValueError):
+        render_positive(good, STOCK, MODEL, mid_target=1.2)
+
+
+# ---------------------------------------------------------------------------
+# Transfer functions and PNG
+# ---------------------------------------------------------------------------
 
 
 def test_srgb_transfer_and_quantisation():
@@ -198,9 +195,9 @@ def test_srgb_transfer_and_quantisation():
     assert srgb_oetf(0.0) == 0.0 and srgb_oetf(1.0) == pytest.approx(1.0)
     q = srgb_oetf_uint16(np.array([[[0.0, 0.18, 1.0]]]))
     assert q.dtype == np.uint16 and q[0, 0, 0] == 0 and q[0, 0, 2] == 65535
-    lin = linear_to_uint16(np.array([[[-1.0, 0.5, 2.0]]]))
-    assert lin[0, 0, 0] == 0 and lin[0, 0, 2] == 65535
-    assert abs(int(lin[0, 0, 1]) - round(0.5 * 65535)) <= 1
+    assert positive_uint16(np.array([[[0.0, 0.18, 1.0]]]))[0, 0, 2] == 65535
+    neg = negative_view_uint8(np.array([[[0.0, 0.5, 1.0]]]))
+    assert neg.dtype == np.uint8 and neg[0, 0, 0] == 0 and neg[0, 0, 2] == 255
 
 
 def test_png_encoder_roundtrip_8_and_16_bit(tmp_path):
@@ -225,12 +222,17 @@ def test_png_encoder_roundtrip_8_and_16_bit(tmp_path):
         write_png_rgb(tmp_path / "bad.png", np.zeros((4, 4, 3), dtype=np.float32))
 
 
-def test_write_outputs_and_raw_npz_access(tmp_path):
-    stock = get_stock("generic400")
-    cfg = SimulationConfig(stock=stock, oversample=3, seed=4, inverted=True)
+# ---------------------------------------------------------------------------
+# Output files
+# ---------------------------------------------------------------------------
+
+
+def test_write_outputs_positive_by_default_and_negative_on_request(tmp_path):
+    cfg = SimulationConfig(stock=STOCK, oversample=3, seed=4)
     rgb = np.full((12, 18, 3), 0.18, dtype=np.float32)
     rgb[3:6, 4:8] = (1.5, 0.2, 0.1)
     result = simulate(rgb, cfg)
+
     written = write_outputs(
         result,
         tmp_path / "out",
@@ -239,100 +241,63 @@ def test_write_outputs_and_raw_npz_access(tmp_path):
     )
     names = set(written["files_by_name"])
     assert names == {
-        "unit_raw_negative.npz",
-        "unit_negative_raw_16bit.png",
-        "unit_negative_view.png",
-        "unit_positive.npz",
         "unit_positive.png",
+        "unit_film_data.npz",
     }
     assert (tmp_path / "out" / "unit_manifest.json").exists()
-    for info in written["files_by_name"].values():
-        assert info["bytes"] > 0 and len(info["sha256"]) == 64
+    assert not (tmp_path / "out" / "unit_negative_view.png").exists()
 
-    raw = load_raw_negative(tmp_path / "out" / "unit_raw_negative.npz")
-    assert raw["raw_scanner_linear"].shape == (12, 18, 3)
-    assert raw["raw_scanner_linear"].dtype == np.float32
-    assert raw["dye_density_ymc"].shape == (12, 18, 3)
-    assert raw["developed_crystals_per_um2"].shape == (12, 18, 3)
-    assert raw["absorbed_photons_per_um2"].shape == (3, 12, 18)
-    assert raw["halation_absorbed_photons_per_um2"].shape == (3, 12, 18)
-    assert raw["dye_order"].tolist() == ["yellow", "magenta", "cyan"]
-    assert raw["channel_order"].tolist() == ["R", "G", "B"]
-    assert isinstance(raw["metadata"], dict)
-    assert raw["metadata"]["schema"] == "film-sim.manifest.v2"
-    # The embedded per-pixel metadata now matches the sidecar manifest,
-    # including caller provenance passed through extra_manifest.
-    assert raw["metadata"]["cli"]["command"] == "unit-test"
-    assert raw["metadata"]["cli"]["gain"] == 1.5
-    assert np.allclose(raw["raw_scanner_linear"], result.raw_linear, atol=1e-6)
-    assert np.allclose(raw["dye_density_ymc"], result.dye_density_ymc, atol=1e-6)
+    data = load_film_data(tmp_path / "out" / "unit_film_data.npz")
+    assert data["positive_linear"].shape == (12, 18, 3)
+    assert data["raw_scanner_linear"].shape == (12, 18, 3)
+    assert data["raw_scanner_linear"].dtype == np.float32
+    assert data["dye_density_ymc"].shape == (12, 18, 3)
+    assert data["developed_crystals_per_um2"].shape == (12, 18, 3)
+    assert data["absorbed_photons_per_um2"].shape == (3, 12, 18)
+    assert data["halation_absorbed_photons_per_um2"].shape == (3, 12, 18)
+    assert data["dye_order"].tolist() == ["yellow", "magenta", "cyan"]
+    assert data["channel_order"].tolist() == ["R", "G", "B"]
+    assert isinstance(data["metadata"], dict)
+    assert data["metadata"]["schema"] == "film-sim.manifest.v3"
+    assert data["metadata"]["cli"]["command"] == "unit-test"
+    assert data["metadata"]["cli"]["gain"] == 1.5
+    assert data["metadata"]["outputs"]["negative_preview"] is False
+    assert np.allclose(data["positive_linear"], result.positive.linear, atol=1e-6)
+    assert np.allclose(data["raw_scanner_linear"], result.raw_linear, atol=1e-6)
+    assert np.allclose(data["dye_density_ymc"], result.dye_density_ymc, atol=1e-6)
 
-    # Positive NPZ carries individual-pixel inverted data.
-    pos = np.load(tmp_path / "out" / "unit_positive.npz", allow_pickle=False)
-    assert pos["positive_linear"].shape == (12, 18, 3)
-    assert pos["estimated_dye_density_ymc"].shape == (12, 18, 3)
-    assert np.allclose(
-        pos["positive_linear"], result.inversion.positive_linear, atol=1e-6
-    )
-
-    # Manifest hashes match files on disk, and 16-bit raw PNG really is 16-bit.
     manifest = json.loads(
         (tmp_path / "out" / "unit_manifest.json").read_text(encoding="utf-8")
     )
     for name, info in manifest["files"].items():
-        data = (tmp_path / "out" / name).read_bytes()
-        assert info["bytes"] == len(data)
-        assert info["sha256"] == hashlib.sha256(data).hexdigest()
-    ihdr, _ = _decode_png(tmp_path / "out" / "unit_negative_raw_16bit.png")
+        raw = (tmp_path / "out" / name).read_bytes()
+        assert info["bytes"] == len(raw)
+        assert info["sha256"] == hashlib.sha256(raw).hexdigest()
+    ihdr, _ = _decode_png(tmp_path / "out" / "unit_positive.png")
     assert ihdr[2] == 16 and ihdr[3] == 2
-    ihdr_pos, _ = _decode_png(tmp_path / "out" / "unit_positive.png")
-    assert ihdr_pos[2] == 16 and ihdr_pos[3] == 2
-    assert manifest["cli"]["command"] == "unit-test"
-    assert manifest["inversion"]["auto_exposure"] is False
-    assert manifest["inversion"]["auto_white_balance"] is False
+    assert manifest["positive"]["auto_exposure"] is False
+    assert manifest["positive"]["auto_white_balance"] is False
+    assert "inversion" not in manifest
+
+    # Adding the extra negative previews, then removing them again.
+    written_neg = write_outputs(result, tmp_path / "out", stem="unit", negative=True)
+    names_neg = set(written_neg["files_by_name"])
+    assert names_neg == {
+        "unit_positive.png",
+        "unit_film_data.npz",
+        "unit_negative_raw_16bit.png",
+        "unit_negative_view.png",
+    }
+    ihdr_neg, _ = _decode_png(tmp_path / "out" / "unit_negative_raw_16bit.png")
+    assert ihdr_neg[2] == 16 and ihdr_neg[3] == 2
+    write_outputs(result, tmp_path / "out", stem="unit", negative=False)
+    assert not (tmp_path / "out" / "unit_negative_raw_16bit.png").exists()
+    assert not (tmp_path / "out" / "unit_negative_view.png").exists()
 
 
-def test_write_outputs_without_inversion_leaves_negative_only(tmp_path):
-    cfg = SimulationConfig(stock=get_stock("generic400"), oversample=3)
-    rgb = np.full((10, 15, 3), 0.18, dtype=np.float32)
-    # First write an inverted render with this stem, then render it negative-only.
-    # The stale positives must be removed so they are not mistaken for output.
-    inverted = simulate(rgb, replace(cfg, inverted=True))
-    write_outputs(inverted, tmp_path, stem="neg")
-    assert (tmp_path / "neg_positive.png").exists()
-    assert (tmp_path / "neg_positive.npz").exists()
-
-    result = simulate(rgb, cfg)
-    written = write_outputs(result, tmp_path, stem="neg")
-    names = set(written["files_by_name"])
-    assert "neg_positive.png" not in names and "neg_positive.npz" not in names
-    assert not (tmp_path / "neg_positive.png").exists()
-    assert not (tmp_path / "neg_positive.npz").exists()
-    assert {
-        "neg_raw_negative.npz",
-        "neg_negative_raw_16bit.png",
-        "neg_negative_view.png",
-    } <= names
-    assert (
-        "neg_manifest.json" not in names and (tmp_path / "neg_manifest.json").exists()
-    )
-    with pytest.raises(ValueError):
-        write_outputs(result, tmp_path, stem="../escape")
-
-
-def test_inversion_and_manifest_reject_invalid_values(tmp_path):
-    cfg = SimulationConfig(stock=get_stock("generic400"), oversample=3)
+def test_write_outputs_rejects_nonfinite_extra_manifest(tmp_path):
+    cfg = SimulationConfig(stock=STOCK, oversample=3)
     result = simulate(np.full((10, 15, 3), 0.18, dtype=np.float32), cfg)
-    raw = np.full((4, 4, 3), 0.5, dtype=np.float32)
-    bad_nan = raw.copy()
-    bad_nan[0, 0, 0] = np.nan
-    with pytest.raises(ValueError, match="finite"):
-        invert_negative(bad_nan, MODEL)
-    with pytest.raises(ValueError, match="non-negative"):
-        invert_negative(-raw, MODEL)
-    with pytest.raises(ValueError, match="finite"):
-        invert_negative(raw, MODEL, print_contrast=float("nan"))
-    # Non-finite extra manifest data is rejected instead of writing NaN tokens.
     with pytest.raises(ValueError):
         write_outputs(
             result,
@@ -340,6 +305,5 @@ def test_inversion_and_manifest_reject_invalid_values(tmp_path):
             stem="bad",
             extra_manifest={"cli": {"gain": np.float32("nan")}},
         )
-    # scanner_density clips underflow only; transmittance above 1 is not clamped.
-    assert scanner_density(np.array([2.0, 0.0]))[0] == pytest.approx(-np.log10(2.0))
-    assert np.isfinite(scanner_density(np.array([0.0]))[0])
+    with pytest.raises(ValueError):
+        write_outputs(result, tmp_path, stem="../escape")

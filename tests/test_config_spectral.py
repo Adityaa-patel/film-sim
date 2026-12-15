@@ -14,7 +14,7 @@ from film_sim.config import (
     CrystalPopulation,
     LayerSpec,
 )
-from film_sim.scan import scanner_crosstalk_matrix
+from film_sim.scan import neutral_reference_dye_density, render_positive
 from film_sim.spectral import (
     build_spectral_model,
     dye_spectra,
@@ -228,22 +228,25 @@ def test_dyes_and_scanner_weights_are_physical():
         and np.max(m) == pytest.approx(1.0)
         and np.max(c) == pytest.approx(1.0)
     )
-    # Magenta and cyan have blue/green unwanted absorption, which is why the
-    # scanner crosstalk matrix is not diagonal and the inverter must unmix it.
+    # Magenta and cyan have blue/green unwanted absorption; the scanner sees
+    # them as crosstalk, while the positive render uses the dye densities.
     assert m[np.argmin(abs(lam - 430))] > 0.2
     assert c[np.argmin(abs(lam - 540))] > 0.15
     integrals = np.sum(model.scanner_response * model.weights_nm[None, :], axis=1)
     assert np.allclose(integrals, 1.0)
-    # Unwanted absorption shows up as off-diagonal scanner crosstalk.
-    mtx = scanner_crosstalk_matrix(
-        model, (0.0, 0.0, 0.0)
-    )  # rows scanner R,G,B; columns dye Y,M,C
-    assert mtx[2, 0] > 0.45  # blue scanner sees yellow
-    assert mtx[1, 1] > 0.45  # green scanner sees magenta
-    assert mtx[0, 2] > 0.35  # red scanner sees cyan
-    assert mtx[2, 0] > mtx[2, 1] > mtx[2, 2]  # blue scanner crosstalk ordering
-    assert mtx[0, 2] > 2.0 * mtx[0, 1]  # red scanner sees cyan more than magenta
-    assert mtx[2, 0] > 2.0 * mtx[2, 1]  # blue scanner sees yellow more than magenta
+
+    # The fixed positive calibration neutralises a mid-grey dye field for both
+    # the standard and blue-longer spectra.
+    for spectral in (
+        SimulationConfig(stock=stock).spectral,
+        SpectralConfig().with_blue_longer(),
+    ):
+        model = build_spectral_model(stock, spectral)
+        mid = neutral_reference_dye_density(stock, model)
+        dye = np.empty((5, 7, 3), dtype=np.float32)
+        dye[:] = mid
+        positive = render_positive(dye, stock, model)
+        assert np.allclose(positive.linear, positive.mid_target, atol=1e-6)
 
 
 def test_spectral_config_overrides_validate_grid_containment():

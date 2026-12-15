@@ -31,5 +31,7 @@ jobs:
         shell: bash
         run: |
           python -c "import numpy as np; s=np.load('examples/demo_scene.npz')['scene_linear_rgb']; np.save('ci_scene.npy', s[:120, :180].astype('float32'))"
-          python -m film_sim render ci_scene.npy -o ci_out --blue-longer --inverted --oversample 3 --stem ci
+          python -m film_sim render ci_scene.npy -o ci_out --blue-longer --negative --oversample 3 --stem ci
           test -f ci_out/ci_positive.png
+          test -f ci_out/ci_negative_view.png
+          test -f ci_out/ci_film_data.npz
