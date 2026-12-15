@@ -117,11 +117,23 @@ Camera RAW files (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2) go through `rawpy` but
 
 If you need an input path with no spatial interpolation at all, supply scene-linear RGB planes in `.npy`/`.npz`.
 
-No RAW files handy? [raw.pixls.us](https://raw.pixls.us/) is a free library of camera RAW samples (most are CC0; check each file), and Wikimedia Commons hosts freely licensed RAW originals. Pick a native Bayer file (CR2/CR3, NEF, ARW, PEF, ORF, RW2 or mosaic DNG), avoid sRAW, X-Trans RAF, X3F and linear DNG, and do not commit the 25–60 MB file — commit the source link, licence and render command instead. [`examples/photo/`](examples/photo/) shows this done with a Pentax K-3 Mark III `.PEF` from raw.pixls.us, rendered with `--crop 1700,1100,2400,1600`.
+No RAW files handy? Get one from [raw.pixls.us](https://raw.pixls.us/) (free sample library, mostly CC0) or Wikimedia Commons. Use a native Bayer file (CR2/CR3, NEF, ARW, PEF, ORF, RW2, mosaic DNG); avoid sRAW, X-Trans RAF, X3F and linear DNG.
 
 ## Demo renders
 
-The committed gallery images are 8-bit display previews of the 16-bit outputs; the raw `.npz` files are not committed because of their size. Commands for reproducing every image are in [`examples/renders/README.md`](examples/renders/README.md). The scene is synthetic vector-style art authored directly in linear light. Bright lamps, windows and neon in the input are part of the depicted light sources; film halation is added only by the base-reflection step in the simulation. A second example rendered from a real camera RAW file is in [`examples/photo/`](examples/photo/).
+The committed gallery images are 8-bit display previews of the 16-bit outputs; the raw `.npz` files are not committed because of their size. Commands for reproducing every image are in [`examples/renders/README.md`](examples/renders/README.md). The scene is synthetic vector-style art authored directly in linear light. Bright lamps, windows and neon in the input are part of the depicted light sources; film halation is added only by the base-reflection step in the simulation.
+
+### Real photo: before / negative / positive
+
+Pentax K-3 Mark III RAW ([raw.pixls.us](https://raw.pixls.us/data/Pentax/K-3%20Mark%20III/IMGP9854.PEF)), cropped to 2400x1600. The left image is the bare RAW decode with only the sRGB display transfer; the other two are the simulated negative and the fixed-curve positive.
+
+| Bare RAW decode | Film-sim raw negative | Film-sim inverted positive |
+|---|---|---|
+| ![Before](examples/renders/castle_before.jpg) | ![Negative](examples/renders/castle_negative.jpg) | ![Positive](examples/renders/castle_positive.jpg) |
+
+```powershell
+film-sim render IMGP9854.PEF -o renders/castle --crop 1700,1100,2400,1600 --inverted --stem castle
+```
 
 ## Tests
 
