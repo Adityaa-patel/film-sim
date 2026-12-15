@@ -4,7 +4,7 @@ Take a raw frame and expose it through a physical 35 mm colour-negative film mod
 
 ![film-sim demo renders](examples/renders/contact_sheet.png)
 
-The gallery shows three positive renders and the optional raw-negative preview. The model produces the grain, halation and colour response; no grain texture, halation asset or film LUT is applied.
+The gallery shows three cinematic positive renders and the optional raw-negative preview. The model produces the grain, halation and colour response; no grain texture, halation asset or film LUT is applied.
 
 ## Install
 
@@ -24,7 +24,7 @@ pip install -e ".[raw,examples,dev]"
 film-sim serve
 ```
 
-This opens a local page at `http://127.0.0.1:8000/`. Drop in a RAW, `.npy` or `.npz` frame, choose a stock, exposure, seed and oversampling, and develop a positive. The raw negative preview is a checkbox, not the main result. Files are processed locally; uploads are capped at 260 MB.
+This opens a local page at `http://127.0.0.1:8000/`. Drop in a RAW, `.npy` or `.npz` frame, choose a stock, look, exposure, seed and oversampling, and develop a positive. The raw negative preview is a checkbox, not the main result. Files are processed locally; uploads are capped at 260 MB.
 
 ![film-sim web UI](examples/renders/ui.jpg)
 
@@ -36,9 +36,10 @@ This opens a local page at `http://127.0.0.1:8000/`. Drop in a RAW, `.npy` or `.
 film-sim render examples/demo_scene.npz -o renders/generic400 --stem generic400
 film-sim render examples/demo_scene.npz -o renders/remjet800 --stock remjetfree800 --stem remjet800
 film-sim render examples/demo_scene.npz -o renders/blue-longer --blue-longer --stem blue-longer
+film-sim render examples/demo_scene.npz -o renders/cinematic --look cinematic --stem cinematic
 ```
 
-The positive is written automatically. Add `--negative` if you also want the raw negative PNG previews:
+The positive is written automatically. `--look cinematic` uses the more graphic print: more contrast and chroma, less literal than the calibrated `natural` print. Add `--negative` if you also want the raw negative PNG previews:
 
 ```powershell
 film-sim render examples/demo_scene.npz -o renders/negative --negative --stem negative
@@ -73,7 +74,7 @@ positive = data["positive_linear"][420, 610]   # R, G, B
 dyes = data["dye_density_ymc"][420, 610]       # yellow, magenta, cyan
 ```
 
-The positive transform is fixed per stock and spectrum: complementary dye mapping, a neutral mid-grey calibration from the model, a print-contrast curve and a mild saturation step. No image histogram or auto exposure is used. Details are in [`docs/PHYSICS.md`](docs/PHYSICS.md).
+The positive transform is fixed per stock, spectrum and look: complementary dye mapping, a neutral mid-grey calibration from the model, a print-contrast curve and a saturation step. `natural` uses the calibrated contrast and chroma; `cinematic` increases both for a more graphic result. No image histogram or auto exposure is used. Details are in [`docs/PHYSICS.md`](docs/PHYSICS.md).
 
 ## Film model
 
@@ -84,7 +85,7 @@ The positive transform is fixed per stock and spectrum: complementary dye mappin
 | Latent image | Fast, medium and slow crystal populations. A crystal develops with probability `P(Poisson(lambda) >= m)`, plus fog. |
 | Development | Poisson thinning on a micro-lattice gives developed crystal counts; each crystal leaves a Gaussian dye cloud. Summed yellow, magenta and cyan densities form the negative. |
 | Scan | Beer–Lambert transmittance through the dyes, support and orange mask, integrated against a 5500 K scanner illuminant and broadband RGB responses. |
-| Positive | Fixed print transform from the simulated dye densities to a normal positive image. |
+| Positive | Fixed print transform from the simulated dye densities, with `natural` and `cinematic` look presets. |
 
 For `generic400`, the matched band absorptions are about R 0.624, G 0.569, B 0.625. Base-reflected fractions are R 0.046, G 0.036, B 0.001; the red and green halation return fractions are 0.024 and 0.020. Halation strength falls exponentially with `anti_halation_od`. See [`docs/PHYSICS.md`](docs/PHYSICS.md) for the equations.
 
@@ -92,6 +93,7 @@ For `generic400`, the matched band absorptions are about R 0.624, G 0.569, B 0.6
 
 ```text
 film-sim render INPUT -o DIR [--stock generic400|remjetfree800|finegrain100]
+                          [--look natural|cinematic]
                           [--seed 0] [--oversample 3] [--exposure-stops 0.0]
                           [--blue-longer] [--red-wavelength-nm N]
                           [--green-wavelength-nm N] [--blue-wavelength-nm N]
@@ -105,18 +107,20 @@ film-sim serve [--host 127.0.0.1] [--port 8000] [--no-open]
 
 `--blue-longer` moves the blue record and the blue-sensitive layer from 450 nm to 700 nm, past red at 650 nm. All transport and halation matrices are recomputed; `--blue-wavelength-nm` overrides the preset. Bands must fit inside the 360–780 nm grid with their 3-sigma tails.
 
+`--look` selects `natural` (the calibrated print, default) or `cinematic` (more contrast and chroma). Both are fixed transforms and both write the same raw film data.
+
 `--oversample` is 3 by default and accepts 3 to 8. Memory and time grow with its square. The CLI refuses grids above 60 million microcells per layer and prints a note above 25 million. Crops up to about 6.6 million pixels fit at oversampling 3.
 
 ## Real photo example
 
-Pentax K-3 Mark III RAW from [raw.pixls.us](https://raw.pixls.us/data/Pentax/K-3%20Mark%20III/IMGP9854.PEF), cropped to 2400×1600. The left image is a bare RAW decode with only the sRGB transfer; the middle is the film-sim positive; the right is the optional raw negative.
+Pentax K-3 Mark III RAW from [raw.pixls.us](https://raw.pixls.us/data/Pentax/K-3%20Mark%20III/IMGP9854.PEF), cropped to 2400×1600. The left image is a bare RAW decode with only the sRGB transfer; the middle is the film-sim positive in the `cinematic` look; the right is the optional raw negative.
 
 | Bare RAW decode | Film-sim positive | Raw negative (extra) |
 |---|---|---|
 | ![Before](examples/renders/castle_before.jpg) | ![Positive](examples/renders/castle_positive.jpg) | ![Negative](examples/renders/castle_negative.jpg) |
 
 ```powershell
-film-sim render IMGP9854.PEF -o renders/castle --crop 1700,1100,2400,1600 --negative --stem castle
+film-sim render IMGP9854.PEF -o renders/castle --crop 1700,1100,2400,1600 --look cinematic --negative --stem castle
 ```
 
 ## Stocks
@@ -143,7 +147,7 @@ No RAW files handy: [raw.pixls.us](https://raw.pixls.us/) is a free sample libra
 pytest -q
 ```
 
-There are 57 tests covering spectral transport and halation, blue-longer crosstalk and band validation, crystal statistics and stock curves, dye-cloud diffusion, positive calibration and colour order, scanning, 8/16-bit PNG encoding, NPZ/manifest integrity, raw loading and crop handling, the local web server, and CLI behaviour. CI runs on Linux and Windows with Python 3.11 and 3.13.
+There are 59 tests covering spectral transport and halation, blue-longer crosstalk and band validation, crystal statistics and stock curves, dye-cloud diffusion, positive calibration and colour order, natural/cinematic looks, scanning, 8/16-bit PNG encoding, NPZ/manifest integrity, raw loading and crop handling, the local web server, and CLI behaviour. CI runs on Linux and Windows with Python 3.11 and 3.13.
 
 ## Limits
 

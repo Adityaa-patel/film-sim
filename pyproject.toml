@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "film-sim"
-version = "0.3.0"
+version = "0.4.0"
 description = "Raw image to film-camera-style positive through a physical 35 mm silver-halide film model."
 readme = "README.md"
 requires-python = ">=3.11"

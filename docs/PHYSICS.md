@@ -249,7 +249,14 @@ Y = 0.2126 R + 0.7152 G + 0.0722 B
 V = clip(Y + saturation * (print_rgb - Y), 0, 1)
 ```
 
-with `saturation = 1.2`. The transform is pointwise: no histogram, auto exposure or per-image constants. `<stem>_positive.png` encodes `V` with the sRGB OETF to 16 bits. The manifest's `positive` block records the neutral calibration, white points, contrast and saturation. The raw scanner data and optional negative preview remain available for inspection, but no scanner inversion is used for the primary image.
+The two fixed looks differ only in these constants:
+
+| Look | `print_contrast` | `mid_target` | `saturation` |
+|---|---:|---:|---:|
+| `natural` | 1.25 | 0.18 | 1.20 |
+| `cinematic` | 1.35 | 0.19 | 1.55 |
+
+The transform is pointwise: no histogram, auto exposure or per-image constants. `<stem>_positive.png` encodes `V` with the sRGB OETF to 16 bits. The manifest's `positive` block records the look, neutral calibration, white points, contrast and saturation. The raw scanner data and optional negative preview remain available for inspection, but no scanner inversion is used for the primary image.
 
 ## 7. Blue-longer preset
 

@@ -16,6 +16,7 @@ const el = {
   limitHint: $("limit-hint"),
   stock: $("stock"),
   stockNote: $("stock-note"),
+  look: $("look"),
   blueLonger: $("blue-longer"),
   exposure: $("exposure"),
   exposureValue: $("exposure-value"),
@@ -196,6 +197,7 @@ async function render() {
 
   const params = new URLSearchParams({
     stock: el.stock.value,
+    look: el.look.value,
     seed: el.seed.value || "0",
     oversample: el.oversample.value,
     exposure: el.exposure.value,
@@ -235,7 +237,7 @@ async function render() {
 
 function showResult(result) {
   el.stageTitle.textContent = result.filename;
-  el.stageSub.textContent = `${result.stock}${result.blue_longer ? " · blue 700 nm" : ""} · developed in ${result.elapsed_seconds}s`;
+  el.stageSub.textContent = `${result.stock} · ${result.look}${result.blue_longer ? " · blue 700 nm" : ""} · developed in ${result.elapsed_seconds}s`;
   el.stageMeta.textContent = `${result.geometry.width_px}×${result.geometry.height_px} px · ${result.geometry.pixel_pitch_um.toFixed(1)} µm`;
   el.placeholder.hidden = true;
 
@@ -243,7 +245,7 @@ function showResult(result) {
   el.positive.src = result.files.positive;
   el.positive.alt = `Positive developed from ${result.filename} with ${result.stock}`;
   el.caption.hidden = false;
-  el.caption.textContent = `${result.stock} · ${result.negative_preview ? "positive + negative" : "positive"} · seed ${result.seed}`;
+  el.caption.textContent = `${result.stock} · ${result.look} · ${result.negative_preview ? "positive + negative" : "positive"} · seed ${result.seed}`;
 
   el.downloads.innerHTML = "";
   addDownload("positive.png · 16-bit", result.files.positive + "?download=1");
@@ -273,6 +275,7 @@ function showResult(result) {
     .map((dye) => (result.records.mean_developed_fraction[dye] * 100).toFixed(0) + "%")
     .join(" / ");
   fact("Stock", result.stock);
+  fact("Look", result.look);
   fact("Record centres R/G/B", `${centers} nm`);
   fact("Seed", String(result.seed));
   fact("Micro-lattice", `${result.oversample}× · ${(result.geometry.microcell_pitch_um || 0).toFixed(2)} µm`);

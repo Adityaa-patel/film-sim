@@ -111,6 +111,7 @@ def _build_config(args: argparse.Namespace) -> SimulationConfig:
         oversample=int(args.oversample),
         seed=int(args.seed),
         exposure_stops=float(args.exposure_stops),
+        look=getattr(args, "look", "natural"),
     )
 
 
@@ -162,6 +163,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 "film_sim_version": __version__,
                 "command": "render",
                 "stock": args.stock,
+                "look": config.look,
             },
         },
     )
@@ -173,6 +175,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "pixel_pitch_um": result.pixel_pitch_um,
         "microcell_pitch_um": result.pixel_pitch_um / config.oversample,
         "stock": config.stock.name,
+        "look": config.look,
         "record_centers_rgb_nm": list(config.spectral.record_centers_nm),
         "oversample": config.oversample,
         "seed": config.seed,
@@ -270,6 +273,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=0,
         help="crystal-development random seed (default: 0)",
+    )
+    render.add_argument(
+        "--look",
+        choices=("natural", "cinematic"),
+        default="natural",
+        help="positive print look: natural (calibrated) or cinematic (more contrast and chroma)",
     )
     render.add_argument(
         "--oversample",

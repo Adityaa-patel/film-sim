@@ -5,123 +5,169 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
   <meta name="description" content="film-sim: expose a raw frame through a physical 35 mm colour-negative model and develop a positive.">
-  <title>film-sim</title>
+  <title>film-sim — develop a frame</title>
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-  <header class="top">
-    <div class="brand">
-      <span class="brand-mark" aria-hidden="true"></span>
-      <span>film-sim</span>
-      <span class="version" id="version"></span>
-    </div>
-    <p class="tagline">Raw frame → silver-halide physics → positive.</p>
-    <a class="top-link" href="https://github.com/Adityaa-patel/film-sim">GitHub</a>
-  </header>
-
-  <main class="layout">
-    <aside class="panel-col" aria-label="Render settings">
-      <section class="panel">
-        <h2>Frame</h2>
-        <label class="drop" id="drop">
-          <input id="file" type="file" accept=".npy,.npz,.dng,.cr2,.cr3,.nef,.arw,.raf,.orf,.rw2,.pef,.raw" hidden>
-          <span class="drop-kicker">Input</span>
-          <span class="drop-title" id="drop-title">Drop a raw frame</span>
-          <span class="drop-meta" id="drop-meta">or click to choose a RAW / NPY / NPZ file</span>
-        </label>
-        <p class="hint" id="limit-hint"></p>
-      </section>
-
-      <section class="panel">
-        <h2>Film</h2>
-        <label class="field">
-          <span>Stock</span>
-          <select id="stock"></select>
-        </label>
-        <p class="stock-note" id="stock-note"></p>
-
-        <label class="check">
-          <input id="blue-longer" type="checkbox">
-          <span>Blue at 700 nm <small>past red</small></span>
-        </label>
-
-        <label class="field">
-          <span class="range-label">Exposure <output id="exposure-value" for="exposure">0.0 EV</output></span>
-          <input id="exposure" type="range" min="-3" max="3" step="0.1" value="0">
-        </label>
-
-        <div class="field-grid">
-          <label class="field">
-            <span>Seed</span>
-            <span class="inline">
-              <input id="seed" type="number" min="0" step="1" value="0">
-              <button class="mini" id="new-seed" type="button" title="New random seed">↻</button>
-            </span>
-          </label>
-          <label class="field">
-            <span>Micro-lattice</span>
-            <select id="oversample">
-              <option value="3">3×</option>
-              <option value="4">4×</option>
-              <option value="5">5×</option>
-            </select>
-          </label>
-        </div>
-      </section>
-
-      <details class="panel detail-panel">
-        <summary>More options</summary>
-        <label class="check">
-          <input id="negative" type="checkbox">
-          <span>Raw negative preview <small>extra</small></span>
-        </label>
-        <label class="field">
-          <span>Crop X,Y,W,H</span>
-          <input id="crop" type="text" inputmode="numeric" placeholder="blank = full frame" autocomplete="off">
-        </label>
-        <p class="hint">Use a crop for full-frame RAW files above the micro-lattice limit. Units are input pixels.</p>
-      </details>
-
-      <button class="render" id="render" type="button" disabled>
-        <span class="render-label">Develop positive</span>
-        <span class="render-time" id="render-time"></span>
-      </button>
-      <p class="status" id="status" role="status" aria-live="polite"></p>
+  <div class="wrap layout">
+    <aside class="sidebar">
+      <a class="name" href="#top" id="top">film-sim</a>
+      <p class="tagline">
+        A 35 mm colour-negative model for raw frames. Silver-halide physics,
+        dye clouds, then a fixed positive print.
+      </p>
+      <nav aria-label="Sections">
+        <a href="#frame">Frame</a>
+        <a href="#film">Film</a>
+        <a href="#result">Result</a>
+        <a href="#about">About</a>
+        <a href="https://github.com/Adityaa-patel/film-sim">GitHub</a>
+        <a href="https://adityaa-patel.github.io/">Portfolio</a>
+      </nav>
+      <p class="version" id="version"></p>
     </aside>
 
-    <section class="stage-col" aria-label="Render result">
-      <div class="stage-head">
-        <div>
-          <h1 id="stage-title">No frame loaded</h1>
-          <p class="stage-sub" id="stage-sub">Choose a frame, pick a stock, develop.</p>
+    <main>
+      <h1>Develop a frame</h1>
+      <p class="lede">
+        Upload a raw frame, choose a stock, and develop a positive through the
+        film model. The raw negative is available as an extra.
+      </p>
+
+      <div class="workspace">
+        <div class="controls">
+          <section class="control-block" id="frame">
+            <h2>Frame</h2>
+            <label class="drop" id="drop">
+              <input id="file" type="file" accept=".npy,.npz,.dng,.cr2,.cr3,.nef,.arw,.raf,.orf,.rw2,.pef,.raw" hidden>
+              <span class="drop-kicker">Input</span>
+              <span class="drop-title" id="drop-title">Drop a raw frame</span>
+              <span class="drop-meta" id="drop-meta">or click to choose a RAW / NPY / NPZ file</span>
+            </label>
+            <p class="hint" id="limit-hint"></p>
+          </section>
+
+          <section class="control-block" id="film">
+            <h2>Film</h2>
+            <label class="field">
+              <span>Stock</span>
+              <select id="stock"></select>
+            </label>
+            <p class="stock-note" id="stock-note"></p>
+
+            <label class="field">
+              <span>Look</span>
+              <select id="look">
+                <option value="natural">Natural · calibrated print</option>
+                <option value="cinematic">Cinematic · more contrast and colour</option>
+              </select>
+            </label>
+
+            <label class="check">
+              <input id="blue-longer" type="checkbox">
+              <span>Blue at 700 nm <small>past red</small></span>
+            </label>
+
+            <label class="field">
+              <span class="range-label">Exposure <output id="exposure-value" for="exposure">0.0 EV</output></span>
+              <input id="exposure" type="range" min="-3" max="3" step="0.1" value="0">
+            </label>
+
+            <div class="field-grid">
+              <label class="field">
+                <span>Seed</span>
+                <span class="inline">
+                  <input id="seed" type="number" min="0" step="1" value="0">
+                  <button class="mini" id="new-seed" type="button" title="New random seed">↻</button>
+                </span>
+              </label>
+              <label class="field">
+                <span>Micro-lattice</span>
+                <select id="oversample">
+                  <option value="3">3×</option>
+                  <option value="4">4×</option>
+                  <option value="5">5×</option>
+                </select>
+              </label>
+            </div>
+          </section>
+
+          <details class="control-block detail-panel">
+            <summary>More options</summary>
+            <label class="check">
+              <input id="negative" type="checkbox">
+              <span>Raw negative preview <small>extra</small></span>
+            </label>
+            <label class="field">
+              <span>Crop X,Y,W,H</span>
+              <input id="crop" type="text" inputmode="numeric" placeholder="blank = full frame" autocomplete="off">
+            </label>
+            <p class="hint">Use a crop for full-frame RAW files above the micro-lattice limit. Units are input pixels.</p>
+          </details>
+
+          <button class="render" id="render" type="button" disabled>
+            <span class="render-label">Develop positive</span>
+            <span class="render-time" id="render-time"></span>
+          </button>
+          <p class="status" id="status" role="status" aria-live="polite"></p>
         </div>
-        <span class="stage-count" id="stage-meta"></span>
+
+        <section class="result-col" id="result" aria-label="Render result">
+          <div class="stage-head">
+            <div>
+              <h2 id="stage-title">No frame loaded</h2>
+              <p class="stage-sub" id="stage-sub">Choose a frame, pick a stock, develop.</p>
+            </div>
+            <span class="stage-count" id="stage-meta"></span>
+          </div>
+
+          <figure class="film-frame">
+            <div class="placeholder" id="placeholder">
+              <p>The positive appears here</p>
+              <span>Bare RAW decode stays in the browser; the film simulation runs locally.</span>
+            </div>
+            <img id="positive" alt="Film-sim positive result" hidden>
+            <figcaption id="caption" hidden></figcaption>
+          </figure>
+
+          <div class="result-strip" id="result-strip" hidden>
+            <div class="downloads" id="downloads"></div>
+          </div>
+
+          <figure class="negative-wrap" id="negative-wrap" hidden>
+            <div class="negative-head">
+              <span>Raw negative</span>
+              <span class="tag">extra</span>
+            </div>
+            <img id="negative-view" alt="Film-sim raw negative scan" loading="lazy">
+          </figure>
+
+          <dl class="facts" id="facts" hidden></dl>
+        </section>
       </div>
 
-      <figure class="film-frame" id="frame">
-        <div class="placeholder" id="placeholder">
-          <p>35 mm colour negative simulation</p>
-          <span>One uploaded frame. No presets, grain overlays or halation assets.</span>
-        </div>
-        <img id="positive" alt="Film-sim positive result" hidden>
-        <figcaption id="caption" hidden></figcaption>
-      </figure>
-
-      <section class="result-strip" id="result-strip" hidden>
-        <div class="downloads" id="downloads"></div>
+      <section class="about" id="about" aria-labelledby="about-title">
+        <h2 id="about-title">About the model</h2>
+        <p>
+          The simulation covers spectral layer absorption, a yellow filter,
+          stochastic silver-halide development, dye-cloud diffusion, base-reflection
+          halation and a physical scan. The positive uses a fixed print transform,
+          with a natural or cinematic look; neither uses per-image auto exposure.
+        </p>
+        <p>
+          <a href="https://github.com/Adityaa-patel/film-sim">Source</a>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/Adityaa-patel/film-sim/blob/main/docs/PHYSICS.md">Physics notes</a>
+          <span aria-hidden="true">·</span>
+          <a href="https://github.com/Adityaa-patel/film-sim/blob/main/examples/renders/contact_sheet.png">Gallery</a>
+        </p>
       </section>
 
-      <figure class="negative-wrap" id="negative-wrap" hidden>
-        <div class="negative-head">
-          <span>Raw negative</span>
-          <span class="tag">extra</span>
-        </div>
-        <img id="negative-view" alt="Film-sim raw negative scan" loading="lazy">
-      </figure>
-
-      <dl class="facts" id="facts" hidden></dl>
-    </section>
-  </main>
+      <footer class="site-footer">
+        <p>Local only. Uploads and renders stay on this machine.</p>
+      </footer>
+    </main>
+  </div>
 
   <script src="/app.js" defer></script>
 </body>

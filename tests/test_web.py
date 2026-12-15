@@ -83,13 +83,15 @@ def test_render_endpoint_positive_default_then_negative(server, tmp_path):
         base,
         payload,
         "scene.npy",
-        "stock=generic400&seed=3&oversample=3&exposure=0&blue_longer=0&negative=0",
+        "stock=generic400&seed=3&oversample=3&exposure=0&blue_longer=0&negative=0&look=cinematic",
     )
     assert result["ok"] is True
+    assert result["look"] == "cinematic"
+    assert result["positive"]["look"] == "cinematic"
     assert result["negative_preview"] is False
     assert set(result["files"]) == {"positive", "film_data", "manifest"}
     assert result["geometry"]["width_px"] == 18
-    assert result["positive"]["mid_target"] == pytest.approx(0.18)
+    assert result["positive"]["mid_target"] == pytest.approx(0.19)
 
     status, headers, body = _get(base + result["files"]["positive"])
     assert status == 200 and headers["Content-Type"] == "image/png"

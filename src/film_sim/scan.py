@@ -27,11 +27,20 @@ _TINY = 1e-12
 _LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float64)
 
 
+_LOOKS = {
+    "natural": {"print_contrast": 1.25, "mid_target": 0.18, "saturation": 1.20},
+    # A fixed, more graphic print look. It is intentionally less literal than
+    # `natural`: more contrast and chroma, still no per-image statistics.
+    "cinematic": {"print_contrast": 1.35, "mid_target": 0.19, "saturation": 1.55},
+}
+
+
 @dataclass(frozen=True)
 class PositiveResult:
     """Primary positive rendering and the fixed calibration used for it."""
 
     linear: np.ndarray
+    look: str
     calibration_dye_ymc: tuple[float, float, float]
     white_density_rgb: tuple[float, float, float]
     print_contrast: float
@@ -129,12 +138,18 @@ def render_positive(
     stock: FilmStock,
     model: SpectralModel,
     *,
-    print_contrast: float = 1.25,
-    mid_target: float = 0.18,
-    saturation: float = 1.2,
+    look: str = "natural",
+    print_contrast: float | None = None,
+    mid_target: float | None = None,
+    saturation: float | None = None,
     reference_raw: float = 0.18,
 ) -> PositiveResult:
     """Render the primary positive image from the simulated dye densities.
+
+    ``look="natural"`` is the calibrated print rendering. ``look="cinematic"``
+    uses a fixed, more graphic print with more contrast and chroma. Both use
+    the same physics; explicit parameter overrides are available for
+    calibration tests.
 
     The transform is fixed for a given stock and spectrum:
 
@@ -143,19 +158,26 @@ def render_positive(
       so neutral scene areas stay neutral instead of picking up the film
       layers' small speed differences.
     * Print contrast: ``clip(dye / white, 0, 1) ** print_contrast``.
-    * Mild chroma scaling around Rec.709 luminance (``saturation``).
+    * Chroma scaling around Rec.709 luminance (``saturation``).
 
     No per-image statistics, histograms or auto-exposure are used.
     """
+    if look not in _LOOKS:
+        raise ValueError("look must be 'natural' or 'cinematic'")
+    selected = _LOOKS[look]
+    contrast = selected["print_contrast"] if print_contrast is None else print_contrast
+    target = selected["mid_target"] if mid_target is None else mid_target
+    chroma = selected["saturation"] if saturation is None else saturation
+
     d = np.asarray(dye_density_ymc, dtype=np.float64)
     if d.ndim != 3 or d.shape[2] != 3:
         raise ValueError(f"dye density must have shape (H, W, 3); got {d.shape}")
     if not np.all(np.isfinite(d)) or np.any(d < 0):
         raise ValueError("dye density must be finite and non-negative")
-    params = (print_contrast, mid_target, saturation, reference_raw)
+    params = (contrast, target, chroma, reference_raw)
     if not all(np.isfinite(v) for v in params):
         raise ValueError("positive rendering parameters must be finite")
-    if print_contrast <= 0 or not (0 < mid_target < 1) or saturation < 0:
+    if contrast <= 0 or not (0 < target < 1) or chroma < 0:
         raise ValueError(
             "require print_contrast > 0, 0 < mid_target < 1 and saturation >= 0"
         )
@@ -164,24 +186,23 @@ def render_positive(
     if any(v <= 0 for v in mid_ymc):
         raise ValueError("neutral reference dye densities must be > 0")
     mid_rgb = (mid_ymc[2], mid_ymc[1], mid_ymc[0])  # C, M, Y -> R, G, B
-    scale = mid_target ** (1.0 / print_contrast)
+    scale = target ** (1.0 / contrast)
     white_rgb = tuple(v / scale for v in mid_rgb)
 
     # Dye order is Y, M, C; positive channels are R<-C, G<-M, B<-Y.
     rgb = np.clip(d[:, :, [2, 1, 0]] / np.asarray(white_rgb), 0.0, 1.0)
-    rgb = np.power(rgb, print_contrast)
+    rgb = np.power(rgb, contrast)
     luma = rgb @ _LUMA
-    positive = np.clip(
-        luma[:, :, None] + saturation * (rgb - luma[:, :, None]), 0.0, 1.0
-    )
+    positive = np.clip(luma[:, :, None] + chroma * (rgb - luma[:, :, None]), 0.0, 1.0)
 
     return PositiveResult(
         linear=positive,
+        look=look,
         calibration_dye_ymc=mid_ymc,
         white_density_rgb=(white_rgb[0], white_rgb[1], white_rgb[2]),
-        print_contrast=float(print_contrast),
-        mid_target=float(mid_target),
-        saturation=float(saturation),
+        print_contrast=float(contrast),
+        mid_target=float(target),
+        saturation=float(chroma),
     )
 
 

@@ -368,6 +368,7 @@ class SimulationConfig:
     exposure_stops: float = 0.0
     oversample: int = 3
     seed: int = 0
+    look: Literal["natural", "cinematic"] = "natural"
 
     def __post_init__(self) -> None:
         _require(
@@ -385,6 +386,10 @@ class SimulationConfig:
             and not isinstance(self.seed, bool)
             and self.seed >= 0,
             "seed must be a non-negative integer",
+        )
+        _require(
+            self.look in ("natural", "cinematic"),
+            "look must be 'natural' or 'cinematic'",
         )
 
     @property

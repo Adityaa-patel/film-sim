@@ -303,6 +303,36 @@ def test_cli_render_writes_files_and_summary(tiny_scene, tmp_path, capsys):
     } <= set(neg_summary["files"])
 
 
+def test_cli_look_modes(tiny_scene, tmp_path, capsys):
+    for look in ("natural", "cinematic"):
+        out = tmp_path / look
+        assert (
+            main(
+                [
+                    "render",
+                    str(tiny_scene),
+                    "-o",
+                    str(out),
+                    "--look",
+                    look,
+                    "--stem",
+                    "look",
+                ]
+            )
+            == 0
+        )
+        summary = json.loads(capsys.readouterr().out)
+        assert summary["look"] == look
+        manifest = json.loads((out / "look_manifest.json").read_text(encoding="utf-8"))
+        assert manifest["simulation"]["look"] == look
+        assert manifest["positive"]["look"] == look
+    with pytest.raises(SystemExit) as exit_info:
+        main(
+            ["render", str(tiny_scene), "-o", str(tmp_path / "bad"), "--look", "sepia"]
+        )
+    assert exit_info.value.code == 2
+
+
 def test_cli_crop(tiny_scene, tmp_path, capsys):
     out = tmp_path / "cropped"
     assert (

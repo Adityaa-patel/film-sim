@@ -146,7 +146,9 @@ def simulate(
 
     raw = scanner_raw_linear(development.dye_density, model)
     density = scanner_density(raw).astype(np.float32)
-    positive = render_positive(development.dye_density, config.stock, model)
+    positive = render_positive(
+        development.dye_density, config.stock, model, look=config.look
+    )
 
     manifest: dict[str, Any] = {
         "schema": "film-sim.manifest.v3",
@@ -178,6 +180,7 @@ def simulate(
             "seed": config.seed,
             "oversample": config.oversample,
             "exposure_stops": config.exposure_stops,
+            "look": config.look,
             "film_plane_photons_per_raw_unit": config.film_plane_photons_per_raw_unit,
         },
         "spectral": model.describe(),
@@ -191,6 +194,7 @@ def simulate(
     manifest["positive"] = {
         "method": "fixed print transform from simulated dye densities",
         "formula": "clip(complementary_dye_density / white_density_rgb, 0, 1) ** print_contrast, then saturation around Rec.709 luma",
+        "look": positive.look,
         "print_contrast": positive.print_contrast,
         "mid_target": positive.mid_target,
         "saturation": positive.saturation,

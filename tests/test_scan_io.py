@@ -170,6 +170,27 @@ def test_positive_recovers_colour_order_from_dye_density():
     assert blue[2] > 1.8 * max(blue[0], blue[1])
 
 
+def test_positive_looks_are_fixed_and_distinct():
+    mid = np.array(neutral_reference_dye_density(STOCK, MODEL), dtype=np.float32)
+    dye = np.empty((10, 14, 3), dtype=np.float32)
+    dye[:] = mid
+    dye[:, :, 2] *= 1.4  # red patch, stronger cyan density
+    natural = render_positive(dye, STOCK, MODEL, look="natural")
+    cinematic = render_positive(dye, STOCK, MODEL, look="cinematic")
+    assert natural.look == "natural" and cinematic.look == "cinematic"
+    assert cinematic.print_contrast > natural.print_contrast
+    assert cinematic.saturation > natural.saturation
+    assert not np.allclose(natural.linear, cinematic.linear)
+    # Both remain neutral where the dye field is neutral.
+    neutral = np.empty((4, 4, 3), dtype=np.float32)
+    neutral[:] = mid
+    for look in ("natural", "cinematic"):
+        result = render_positive(neutral, STOCK, MODEL, look=look)
+        assert np.allclose(result.linear, result.mid_target, atol=1e-6)
+    with pytest.raises(ValueError, match="look"):
+        render_positive(neutral, STOCK, MODEL, look="sepia")
+
+
 def test_positive_rejects_invalid_input_and_parameters():
     good = np.full((4, 4, 3), 0.5, dtype=np.float32)
     bad = good.copy()

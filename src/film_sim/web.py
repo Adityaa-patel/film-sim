@@ -141,6 +141,7 @@ def _render_upload(
         raise ValueError("seed, oversample and exposure must be numeric") from exc
     blue_longer = _parse_bool(params.get("blue_longer"))
     want_negative = _parse_bool(params.get("negative"))
+    look = params.get("look", "natural")
     crop = _parse_crop_param(params.get("crop"))
 
     spectral = SpectralConfig()
@@ -152,6 +153,7 @@ def _render_upload(
         exposure_stops=exposure_stops,
         oversample=oversample,
         seed=seed,
+        look=look,
     )
 
     job_id = uuid.uuid4().hex[:12]
@@ -224,6 +226,7 @@ def _render_upload(
             "filename": Path(filename).name,
             "elapsed_seconds": round(elapsed, 2),
             "stock": stock_name,
+            "look": config.look,
             "blue_longer": blue_longer,
             "negative_preview": want_negative,
             "record_centers_rgb_nm": list(config.spectral.record_centers_nm),
