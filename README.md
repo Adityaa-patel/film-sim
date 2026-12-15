@@ -79,7 +79,7 @@ film-sim render INPUT -o DIR [--stock generic400|remjetfree800|finegrain100]
                           [--seed 0] [--oversample 3] [--exposure-stops 0.0]
                           [--blue-longer] [--red-wavelength-nm N]
                           [--green-wavelength-nm N] [--blue-wavelength-nm N]
-                          [--inverted] [--stem render]
+                          [--inverted] [--stem render] [--crop X,Y,W,H]
                           [--raw-wb metadata|daylight|none] [--raw-gains R,G,B]
 film-sim inspect INPUT
 film-sim stocks
@@ -97,7 +97,7 @@ film-sim physics [--stock STOCK] [--blue-longer] [wavelength options]
 | Reflected blue photons reabsorbed in layers | ~0 | 0.022 |
 | Effective blue halation sigma | 34.6 um | 41.8 um |
 
-`--oversample` accepts 3 to 8 (default 3). Memory and time grow with its square. The CLI refuses grids above 60 million microcells per layer and prints a note above 25 million. A 1500 x 1000 render at oversampling 3 takes about 27 seconds and writes an approximately 80 MB raw `.npz`.
+`--oversample` accepts 3 to 8 (default 3). Memory and time grow with its square. The CLI refuses grids above 60 million microcells per layer and prints a note above 25 million. A 1500 x 1000 render at oversampling 3 takes about 27 seconds and writes an approximately 80 MB raw `.npz`. Full-frame camera RAW files (24 MP and up) exceed the limit at oversampling 3, so crop them first with `--crop X,Y,W,H` in input pixels; crops up to about 6.6 million pixels fit.
 
 ## Stocks
 
@@ -117,9 +117,11 @@ Camera RAW files (DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2) go through `rawpy` but
 
 If you need an input path with no spatial interpolation at all, supply scene-linear RGB planes in `.npy`/`.npz`.
 
+No RAW files handy? [raw.pixls.us](https://raw.pixls.us/) is a free library of camera RAW samples (most are CC0; check each file), and Wikimedia Commons hosts freely licensed RAW originals. Pick a native Bayer file (CR2/CR3, NEF, ARW, PEF, ORF, RW2 or mosaic DNG), avoid sRAW, X-Trans RAF, X3F and linear DNG, and do not commit the 25–60 MB file — commit the source link, licence and render command instead. [`examples/photo/`](examples/photo/) shows this done with a Pentax K-3 Mark III `.PEF` from raw.pixls.us, rendered with `--crop 1700,1100,2400,1600`.
+
 ## Demo renders
 
-The committed gallery images are 8-bit display previews of the 16-bit outputs; the raw `.npz` files are not committed because of their size. Commands for reproducing every image are in [`examples/renders/README.md`](examples/renders/README.md). The scene is synthetic vector-style art authored directly in linear light. Bright lamps, windows and neon in the input are part of the depicted light sources; film halation is added only by the base-reflection step in the simulation.
+The committed gallery images are 8-bit display previews of the 16-bit outputs; the raw `.npz` files are not committed because of their size. Commands for reproducing every image are in [`examples/renders/README.md`](examples/renders/README.md). The scene is synthetic vector-style art authored directly in linear light. Bright lamps, windows and neon in the input are part of the depicted light sources; film halation is added only by the base-reflection step in the simulation. A second example rendered from a real camera RAW file is in [`examples/photo/`](examples/photo/).
 
 ## Tests
 
@@ -127,7 +129,7 @@ The committed gallery images are 8-bit display previews of the 16-bit outputs; t
 pytest -q
 ```
 
-The 53 tests cover spectral transport and halation, blue-longer crosstalk and band validation, Poisson crystal statistics and characteristic curves for all stocks, dye-cloud diffusion and counting noise, scanning and fixed inversion, 8/16-bit PNG encoding, raw NPZ and manifest integrity, canonical and camera RAW loading (synthetic mosaics), non-finite input rejection, and CLI behaviour. CI runs on Linux and Windows with Python 3.11 and 3.13.
+The 54 tests cover spectral transport and halation, blue-longer crosstalk and band validation, Poisson crystal statistics and characteristic curves for all stocks, dye-cloud diffusion and counting noise, scanning and fixed inversion, 8/16-bit PNG encoding, raw NPZ and manifest integrity, canonical and camera RAW loading (synthetic mosaics), non-finite input rejection, cropping, and CLI behaviour. CI runs on Linux and Windows with Python 3.11 and 3.13.
 
 ## Limits
 

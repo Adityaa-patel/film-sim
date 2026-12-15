@@ -276,7 +276,52 @@ def test_cli_render_writes_files_and_summary(tiny_scene, tmp_path, capsys):
     manifest = json.loads((out / "cli_manifest.json").read_text(encoding="utf-8"))
     assert manifest["cli"]["command"] == "render"
     assert manifest["input"]["kind"] == "scene-linear-rgb"
+    assert manifest["input"]["crop_xywh"] is None
     assert manifest["simulation"]["inverted"] is True
+
+
+def test_cli_crop(tiny_scene, tmp_path, capsys):
+    out = tmp_path / "cropped"
+    assert (
+        main(
+            [
+                "render",
+                str(tiny_scene),
+                "-o",
+                str(out),
+                "--crop",
+                "3,2,10,8",
+                "--oversample",
+                "3",
+            ]
+        )
+        == 0
+    )
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["input"]["shape"] == [8, 10]
+    manifest = json.loads((out / "render_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["input"]["crop_xywh"] == [3, 2, 10, 8]
+    assert manifest["geometry"]["height_px"] == 8
+    assert manifest["geometry"]["width_px"] == 10
+
+    # Out-of-frame and malformed crops are handled errors.
+    assert (
+        main(
+            [
+                "render",
+                str(tiny_scene),
+                "-o",
+                str(tmp_path / "badcrop"),
+                "--crop",
+                "20,10,20,20",
+            ]
+        )
+        == 2
+    )
+    assert "exceeds frame size" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as crop_exit:
+        main(["render", str(tiny_scene), "-o", str(tmp_path / "x"), "--crop", "1,2,3"])
+    assert crop_exit.value.code == 2
 
 
 def test_cli_blue_longer_and_wavelength_overrides(tiny_scene, tmp_path, capsys):

@@ -48,6 +48,25 @@ def _parse_gains(text: str) -> tuple[float, float, float]:
     return values  # type: ignore[return-value]
 
 
+def _parse_crop(text: str) -> tuple[int, int, int, int]:
+    """Parse `--crop X,Y,W,H` in input pixels."""
+    parts = [p.strip() for p in text.split(",")]
+    if len(parts) != 4:
+        raise argparse.ArgumentTypeError(
+            "crop must be four comma-separated integers: X,Y,W,H"
+        )
+    try:
+        values = tuple(int(p) for p in parts)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            "crop values must be integers: X,Y,W,H"
+        ) from exc
+    x, y, w, h = values
+    if x < 0 or y < 0 or w < 1 or h < 1:
+        raise argparse.ArgumentTypeError("crop requires X>=0, Y>=0, W>=1, H>=1")
+    return values
+
+
 def _add_spectral_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--blue-longer",
@@ -138,7 +157,16 @@ def _cmd_render(args: argparse.Namespace) -> int:
         gains_rgb=args.raw_gains,
     )
     t0 = time.perf_counter()
-    h, w = _peek_frame_shape(args.input)
+    full_h, full_w = _peek_frame_shape(args.input)
+    if args.crop is not None:
+        crop_x, crop_y, crop_w, crop_h = args.crop
+        if crop_x + crop_w > full_w or crop_y + crop_h > full_h:
+            raise ValueError(
+                f"crop X,Y,W,H={args.crop} exceeds frame size {(full_w, full_h)} (W,H)"
+            )
+        h, w = crop_h, crop_w
+    else:
+        h, w = full_h, full_w
     microcells = h * w * config.oversample * config.oversample
     if microcells > _MAX_MICROCELLS:
         raise ValueError(
@@ -152,6 +180,12 @@ def _cmd_render(args: argparse.Namespace) -> int:
         )
     frame = load_raw_frame(args.input, raw_options)
     rgb = frame.scene_linear_rgb
+    if args.crop is not None:
+        crop_x, crop_y, crop_w, crop_h = args.crop
+        rgb = np.ascontiguousarray(
+            rgb[crop_y : crop_y + crop_h, crop_x : crop_x + crop_w]
+        )
+        h, w = rgb.shape[:2]
 
     result = simulate(rgb, config, source_metadata=frame.metadata)
     elapsed = time.perf_counter() - t0
@@ -163,6 +197,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
             "input": {
                 "path": str(Path(args.input).resolve()),
                 "kind": frame.kind,
+                "crop_xywh": list(args.crop) if args.crop is not None else None,
                 "metadata": frame.metadata,
             },
             "cli": {
@@ -292,6 +327,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     render.add_argument(
         "--stem", default="render", help="output file-name prefix (default: render)"
+    )
+    render.add_argument(
+        "--crop",
+        type=_parse_crop,
+        default=None,
+        metavar="X,Y,W,H",
+        help="crop the input frame in pixels before simulating, e.g. --crop 1000,800,2400,1600",
     )
     render.add_argument(
         "--raw-wb",
