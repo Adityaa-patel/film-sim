@@ -26,10 +26,10 @@ jobs:
         run: |
           python examples/make_demo_scene.py
           python -m film_sim inspect examples/demo_scene.npz
-          python -m film_sim physics --what-if blue-longer
+          python -m film_sim physics --blue-longer
       - name: Smoke-test a small render
         shell: bash
         run: |
           python -c "import numpy as np; s=np.load('examples/demo_scene.npz')['scene_linear_rgb']; np.save('ci_scene.npy', s[:120, :180].astype('float32'))"
-          python -m film_sim render ci_scene.npy -o ci_out --inverted --oversample 3 --stem ci
+          python -m film_sim render ci_scene.npy -o ci_out --blue-longer --inverted --oversample 3 --stem ci
           test -f ci_out/ci_positive.png

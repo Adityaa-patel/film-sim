@@ -53,7 +53,8 @@ class SimulationResult:
     manifest: dict[str, Any]
 
 
-def _jsonable(value: Any) -> Any:
+def to_jsonable(value: Any) -> Any:
+    """Recursively convert NumPy scalars/arrays and Paths to JSON-safe values."""
     if isinstance(value, np.ndarray):
         return value.tolist()
     if isinstance(value, np.generic):
@@ -61,9 +62,9 @@ def _jsonable(value: Any) -> Any:
     if isinstance(value, Path):
         return str(value)
     if isinstance(value, dict):
-        return {str(k): _jsonable(v) for k, v in value.items()}
+        return {str(k): to_jsonable(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_jsonable(v) for v in value]
+        return [to_jsonable(v) for v in value]
     return value
 
 
@@ -110,7 +111,7 @@ def simulate(
     rgb : ndarray, shape (H, W, 3), floating point
         Scene-linear raw values.  0.18 is mid-grey; highlights may exceed 1.
     config : SimulationConfig
-        Stock, spectral scenario, format, exposure trim, seed and micro-lattice
+        Stock, spectral bands, format, exposure trim, seed and micro-lattice
         oversampling.  The ``inverted`` flag only adds the optional positive
         rendering; it never changes the negative physics.
     source_metadata : dict, optional
@@ -148,7 +149,7 @@ def simulate(
         inversion = invert_negative(raw, model)
 
     manifest: dict[str, Any] = {
-        "schema": "film-sim.manifest.v1",
+        "schema": "film-sim.manifest.v2",
         "film_sim_version": __version__,
         "created_utc": datetime.now(UTC).isoformat(),
         "conventions": {
@@ -177,7 +178,6 @@ def simulate(
             "seed": config.seed,
             "oversample": config.oversample,
             "exposure_stops": config.exposure_stops,
-            "what_if": config.what_if,
             "inverted": config.inverted,
             "film_plane_photons_per_raw_unit": config.film_plane_photons_per_raw_unit,
         },
@@ -186,7 +186,7 @@ def simulate(
         "development": development.stats,
         "scan": scan_summary(raw, model),
         "invariants": INVARIANTS,
-        "source": _jsonable(source_metadata or {}),
+        "source": to_jsonable(source_metadata or {}),
     }
 
     if inversion is not None:
@@ -215,5 +215,5 @@ def simulate(
         config=config,
         pixel_pitch_um=pixel_pitch_um,
         spectral_model=model,
-        manifest=_jsonable(manifest),
+        manifest=to_jsonable(manifest),
     )

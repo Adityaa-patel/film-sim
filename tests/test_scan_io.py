@@ -6,6 +6,7 @@ import hashlib
 import json
 import struct
 import zlib
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -230,7 +231,12 @@ def test_write_outputs_and_raw_npz_access(tmp_path):
     rgb = np.full((12, 18, 3), 0.18, dtype=np.float32)
     rgb[3:6, 4:8] = (1.5, 0.2, 0.1)
     result = simulate(rgb, cfg)
-    written = write_outputs(result, tmp_path / "out", stem="unit")
+    written = write_outputs(
+        result,
+        tmp_path / "out",
+        stem="unit",
+        extra_manifest={"cli": {"command": "unit-test", "gain": np.float32(1.5)}},
+    )
     names = set(written["files_by_name"])
     assert names == {
         "unit_raw_negative.npz",
@@ -253,7 +259,11 @@ def test_write_outputs_and_raw_npz_access(tmp_path):
     assert raw["dye_order"].tolist() == ["yellow", "magenta", "cyan"]
     assert raw["channel_order"].tolist() == ["R", "G", "B"]
     assert isinstance(raw["metadata"], dict)
-    assert raw["metadata"]["schema"] == "film-sim.manifest.v1"
+    assert raw["metadata"]["schema"] == "film-sim.manifest.v2"
+    # The embedded per-pixel metadata now matches the sidecar manifest,
+    # including caller provenance passed through extra_manifest.
+    assert raw["metadata"]["cli"]["command"] == "unit-test"
+    assert raw["metadata"]["cli"]["gain"] == 1.5
     assert np.allclose(raw["raw_scanner_linear"], result.raw_linear, atol=1e-6)
     assert np.allclose(raw["dye_density_ymc"], result.dye_density_ymc, atol=1e-6)
 
@@ -277,16 +287,27 @@ def test_write_outputs_and_raw_npz_access(tmp_path):
     assert ihdr[2] == 16 and ihdr[3] == 2
     ihdr_pos, _ = _decode_png(tmp_path / "out" / "unit_positive.png")
     assert ihdr_pos[2] == 16 and ihdr_pos[3] == 2
+    assert manifest["cli"]["command"] == "unit-test"
     assert manifest["inversion"]["auto_exposure"] is False
     assert manifest["inversion"]["auto_white_balance"] is False
 
 
 def test_write_outputs_without_inversion_leaves_negative_only(tmp_path):
     cfg = SimulationConfig(stock=get_stock("generic400"), oversample=3)
-    result = simulate(np.full((10, 15, 3), 0.18, dtype=np.float32), cfg)
+    rgb = np.full((10, 15, 3), 0.18, dtype=np.float32)
+    # First write an inverted render with this stem, then render it negative-only.
+    # The stale positives must be removed so they are not mistaken for output.
+    inverted = simulate(rgb, replace(cfg, inverted=True))
+    write_outputs(inverted, tmp_path, stem="neg")
+    assert (tmp_path / "neg_positive.png").exists()
+    assert (tmp_path / "neg_positive.npz").exists()
+
+    result = simulate(rgb, cfg)
     written = write_outputs(result, tmp_path, stem="neg")
     names = set(written["files_by_name"])
     assert "neg_positive.png" not in names and "neg_positive.npz" not in names
+    assert not (tmp_path / "neg_positive.png").exists()
+    assert not (tmp_path / "neg_positive.npz").exists()
     assert {
         "neg_raw_negative.npz",
         "neg_negative_raw_16bit.png",
@@ -297,3 +318,28 @@ def test_write_outputs_without_inversion_leaves_negative_only(tmp_path):
     )
     with pytest.raises(ValueError):
         write_outputs(result, tmp_path, stem="../escape")
+
+
+def test_inversion_and_manifest_reject_invalid_values(tmp_path):
+    cfg = SimulationConfig(stock=get_stock("generic400"), oversample=3)
+    result = simulate(np.full((10, 15, 3), 0.18, dtype=np.float32), cfg)
+    raw = np.full((4, 4, 3), 0.5, dtype=np.float32)
+    bad_nan = raw.copy()
+    bad_nan[0, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        invert_negative(bad_nan, MODEL)
+    with pytest.raises(ValueError, match="non-negative"):
+        invert_negative(-raw, MODEL)
+    with pytest.raises(ValueError, match="finite"):
+        invert_negative(raw, MODEL, print_contrast=float("nan"))
+    # Non-finite extra manifest data is rejected instead of writing NaN tokens.
+    with pytest.raises(ValueError):
+        write_outputs(
+            result,
+            tmp_path / "badmeta",
+            stem="bad",
+            extra_manifest={"cli": {"gain": np.float32("nan")}},
+        )
+    # scanner_density clips underflow only; transmittance above 1 is not clamped.
+    assert scanner_density(np.array([2.0, 0.0]))[0] == pytest.approx(-np.log10(2.0))
+    assert np.isfinite(scanner_density(np.array([0.0]))[0])

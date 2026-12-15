@@ -7,7 +7,7 @@ import json
 import numpy as np
 import pytest
 
-from film_sim import FilmFormat, SimulationConfig, apply_what_if, get_stock, simulate
+from film_sim import FilmFormat, SimulationConfig, get_stock, simulate
 from film_sim.cli import main
 from film_sim.stocks import GENERIC_400, REMJETFREE_800
 
@@ -138,27 +138,27 @@ def test_halation_halo_emerges_from_base_reflection():
     assert abs(float(halo_b_std) - float(halo_b_expected_bg)) < 0.05
 
 
-def test_what_if_blue_longer_produces_crosstalk_in_the_simulated_negative():
+def test_blue_longer_produces_crosstalk_in_the_simulated_negative():
     h, w = 48, 72
     rgb = np.full((h, w, 3), 0.004, dtype=np.float32)
     rgb[24, 36] = (0.0, 0.0, 300.0)  # pure "blue" point in raw channel 2
     std_cfg = _cfg()
-    alt_cfg = apply_what_if(std_cfg, "blue-longer")
+    alt_cfg = _cfg(spectral=std_cfg.spectral.with_blue_longer())
     std = simulate(rgb, std_cfg)
     alt = simulate(rgb, alt_cfg)
     assert std.manifest["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 450.0]
     assert alt.manifest["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 700.0]
-    # Standard: blue only forms yellow dye.  What-if: the long "blue" light
+    # Standard: blue only forms yellow dye.  Blue-longer: the long "blue" light
     # also exposes the red-sensitised layer (cyan dye) and creates halation.
     y_std, y_alt = std.dye_density_ymc[24, 36], alt.dye_density_ymc[24, 36]
     assert y_std[2] < 0.03  # no cyan dye in standard
-    assert y_alt[2] > 0.5  # strong cyan crosstalk in what-if
+    assert y_alt[2] > 0.5  # strong cyan crosstalk
     assert y_alt[2] > 0.05 * y_alt[0]
     # The spatial halation footprint also changes.
     assert np.sum(alt.exposure.halation) > np.sum(std.exposure.halation) + 1.0
     # Raw negative pixels differ accordingly.
     assert not np.allclose(std.raw_linear, alt.raw_linear)
-    # A uniform blue field: what-if blue creates a markedly different layer mix.
+    # A uniform blue field gives a different layer mix.
     flat = np.full((12, 18, 3), (0.0, 0.0, 0.3), dtype=np.float32)
     a = simulate(flat, std_cfg)
     b = simulate(flat, alt_cfg)
@@ -200,7 +200,7 @@ def test_granularity_and_fog_are_emergent_not_overlaid():
 def test_manifest_contains_physics_audit_and_invariants():
     res = simulate(np.full((12, 18, 3), 0.18, dtype=np.float32), _cfg())
     m = res.manifest
-    assert m["schema"] == "film-sim.manifest.v1"
+    assert m["schema"] == "film-sim.manifest.v2"
     assert m["stock"]["name"] == "generic400"
     assert m["simulation"]["seed"] == 0 and m["simulation"]["oversample"] == 3
     assert m["simulation"]["inverted"] is False
@@ -258,7 +258,8 @@ def test_cli_render_writes_files_and_summary(tiny_scene, tmp_path, capsys):
     summary = json.loads(captured.out)
     assert summary["ok"] is True
     assert summary["stock"] == "generic400"
-    assert summary["what_if"] == "standard"
+    assert summary["record_centers_rgb_nm"] == [650.0, 550.0, 450.0]
+    assert "what_if" not in summary
     assert summary["inverted"] is True
     assert summary["input"]["kind"] == "scene-linear-rgb"
     names = set(summary["files"])
@@ -278,7 +279,7 @@ def test_cli_render_writes_files_and_summary(tiny_scene, tmp_path, capsys):
     assert manifest["simulation"]["inverted"] is True
 
 
-def test_cli_what_if_and_wavelength_overrides(tiny_scene, tmp_path, capsys):
+def test_cli_blue_longer_and_wavelength_overrides(tiny_scene, tmp_path, capsys):
     out = tmp_path / "blue"
     code = main(
         [
@@ -286,8 +287,7 @@ def test_cli_what_if_and_wavelength_overrides(tiny_scene, tmp_path, capsys):
             str(tiny_scene),
             "-o",
             str(out),
-            "--what-if",
-            "blue-longer",
+            "--blue-longer",
             "--blue-wavelength-nm",
             "690",
             "--stock",
@@ -302,10 +302,31 @@ def test_cli_what_if_and_wavelength_overrides(tiny_scene, tmp_path, capsys):
     capsys.readouterr()
     manifest = json.loads((out / "blue_manifest.json").read_text(encoding="utf-8"))
     assert manifest["stock"]["name"] == "remjetfree800"
-    assert manifest["simulation"]["what_if"] == "blue-longer"
+    assert "what_if" not in manifest["simulation"]
+    # Explicit wavelength overrides the --blue-longer preset of 700 nm.
     assert manifest["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 690.0]
     assert manifest["simulation"]["seed"] == 7
     assert "blue_positive.png" not in {p.name for p in out.iterdir()}
+
+    # Preset alone gives 700 nm.
+    out2 = tmp_path / "blue700"
+    assert (
+        main(
+            [
+                "render",
+                str(tiny_scene),
+                "-o",
+                str(out2),
+                "--blue-longer",
+                "--oversample",
+                "3",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    m2 = json.loads((out2 / "render_manifest.json").read_text(encoding="utf-8"))
+    assert m2["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 700.0]
 
 
 def test_cli_inspect_stocks_and_physics(tiny_scene, capsys):
@@ -322,11 +343,14 @@ def test_cli_inspect_stocks_and_physics(tiny_scene, capsys):
     }
     assert all(len(s["layers"]) == 3 for s in stocks)
 
-    assert main(["physics", "--stock", "generic400", "--what-if", "blue-longer"]) == 0
+    assert main(["physics", "--stock", "generic400", "--blue-longer"]) == 0
     physics = json.loads(capsys.readouterr().out)
-    assert physics["what_if"] == "blue-longer"
+    assert physics["record_centers_rgb_nm"] == [650.0, 550.0, 700.0]
     assert physics["spectral"]["record_centers_rgb_nm"] == [650.0, 550.0, 700.0]
-    assert physics["spectral"]["halation_absorption_layer_by_rgb_channel"][0][2] > 0.01
+    assert physics["spectral"]["halation_absorption_layer_by_rgb_channel"][0][2] > 0.015
+    assert (
+        physics["spectral"]["halation_absorption_layer_by_rgb_channel"][2][2] > 0.0045
+    )
 
 
 def test_cli_errors_are_reported_without_traceback(tmp_path, capsys):
@@ -347,6 +371,59 @@ def test_cli_errors_are_reported_without_traceback(tmp_path, capsys):
     np.save(bad, arr)
     assert main(["render", str(bad), "-o", str(tmp_path / "x")]) == 2
     assert "NaN" in capsys.readouterr().err
+
+    # A record band that would leave the integration grid is rejected.
+    assert (
+        main(
+            [
+                "render",
+                str(tiny_scene),
+                "-o",
+                str(tmp_path / "x"),
+                "--blue-wavelength-nm",
+                "755",
+            ]
+        )
+        == 2
+    )
+    assert "outside" in capsys.readouterr().err
+
+    # NaN wavelength must not silently produce an all-zero exposure.
+    assert (
+        main(
+            [
+                "render",
+                str(tiny_scene),
+                "-o",
+                str(tmp_path / "x"),
+                "--blue-wavelength-nm",
+                "nan",
+            ]
+        )
+        == 2
+    )
+    assert "finite" in capsys.readouterr().err
+
+    # Non-finite raw gains are an argparse error.
+    with pytest.raises(SystemExit) as gains_exit:
+        main(
+            [
+                "render",
+                str(tiny_scene),
+                "-o",
+                str(tmp_path / "x"),
+                "--raw-gains",
+                "nan,1,1",
+            ]
+        )
+    assert gains_exit.value.code == 2
+    assert "finite and positive" in capsys.readouterr().err
+
+    # An output path that is an existing file is a handled error, not a traceback.
+    blocker = tmp_path / "blocker"
+    blocker.write_text("not a directory")
+    assert main(["render", str(tiny_scene), "-o", str(blocker)]) == 2
+    assert "film-sim: error:" in capsys.readouterr().err
 
     # argparse handles invalid CLI choices itself (exit code 2, no traceback).
     with pytest.raises(SystemExit) as exit_info:

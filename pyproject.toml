@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "film-sim"
-version = "0.1.0"
+version = "0.2.0"
 description = "First-principles 35 mm colour-negative film simulator: silver-halide crystals, dye clouds and raw scans."
 readme = "README.md"
 requires-python = ">=3.11"

@@ -1,13 +1,13 @@
 # Physics of film-sim
 
-This document describes the model actually implemented in `src/film_sim/`. It is written so that every number in the output manifest can be traced back to an equation and a parameter. Units are micrometres unless a symbol says otherwise.
+This document describes the model implemented in `src/film_sim/`. Units are micrometres unless a symbol says otherwise.
 
 ## 1. Conventions
 
 * Raw images are `(H, W, 3)` floating-point **R, G, B** scene-linear values. Raw 0.18 is mid-grey; values above 1 are valid highlights and are never clipped.
 * Emulsion layers are ordered top-to-bottom: **blue-sensitive → yellow dye**, **green-sensitive → magenta dye**, **red-sensitive → cyan dye**. Dye fields are stored in **Y, M, C** order. Layer index 0 is the top blue layer; index 2 is the bottom red layer.
 * Each raw channel *c* is assigned to one layer: R → cyan layer, G → magenta layer, B → yellow layer. The exposing band and the matching layer's sensitization band share the same record centre and FWHM.
-* Wavelength grid: 380–720 nm in 5 nm steps (69 samples); integrals use the trapezoidal rule.
+* Wavelength grid: 360–780 nm in 5 nm steps (85 samples); integrals use the trapezoidal rule. Each record band must fit inside the grid with its 3σ tails, otherwise `SpectralConfig` raises `ValueError`.
 
 ## 2. Exposure scale
 
@@ -64,9 +64,9 @@ A_down[l, c] = ∫ S_c(λ) * exp(−Σ_{j<l} τ_j(λ)) * [T_yf(λ) if l ≥ 1] *
 Standard stack (`generic400`), rows Y/M/C, columns R/G/B:
 
 ```
-A_down = [[0.0000, 0.0046, 0.6255],
+A_down = [[0.0000, 0.0046, 0.6246],
           [0.0020, 0.5689, 0.0011],
-          [0.6247, 0.0019, 0.0000]]
+          [0.6243, 0.0019, 0.0000]]
 ```
 
 Summing over layers cannot exceed 1 for any channel; the remainder is transmitted through the yellow filter (blue) or reaches the base (mostly red and some green).
@@ -78,7 +78,7 @@ Light reaching the base has spectrum `S_c(λ) * exp(−Σ_j τ_j(λ)) * T_yf(λ)
 ```
 R_base(λ) = interp(λ; [450, 550, 650], [R_B, R_G, R_R])      stock effective reflectance before AH
 R_eff(λ) = R_base(λ) * 10^(−OD_AH)                            anti-halation attenuation
-w0(λ) = S_c(λ) * exp(−Σ_j τ_j(λ)) * T_yf(λ) * 10^(−D_support) * R_eff(λ)
+w0(λ) = S_c(λ) * exp(−Σ_j τ_j(λ)) * T_yf(λ) * 10^(−2·D_support) * R_eff(λ)
 ```
 
 `w0(λ)` is the reflected spectrum starting upward from the base. It traverses the red layer, green layer, yellow filter and blue layer in that order. The fraction of incident band photons that are reflected and then re-absorbed in layer *l* is
@@ -92,13 +92,13 @@ l = 0 (yellow): A_up[0,c] = ∫ w0(λ) e^(−τ_2) e^(−τ_1) T_yf (1 − exp(�
 Standard stack:
 
 ```
-A_up   = [[0.00000, 0.00004, 0.00001],
-          [0.00018, 0.02237, 0.00009],
-          [0.02737, 0.00023, 0.00000]]
-base_reflected_fraction = [0.0510, 0.0398, 0.0010]      (R, G, B)
+A_up   = [[0.00000, 0.00003, 0.00001],
+          [0.00016, 0.01993, 0.00008],
+          [0.02438, 0.00020, 0.00000]]
+base_reflected_fraction = [0.0455, 0.0355, 0.0009]      (R, G, B)
 ```
 
-So for red-record light the returned exposure is 2.74 % of the incident band fluence and lands almost entirely in the red-sensitive layer, giving a red/orange halo once inverted. Raising `anti_halation_od` by one unit divides every `A_up` entry by 10; setting `anti_halation_od` to 0.02 (as in `remjetfree800`) multiplies it by roughly 3.4 relative to `generic400`.
+So for red-record light the returned exposure is 2.44 % of the incident band fluence and lands almost entirely in the red-sensitive layer, giving a red/orange halo once inverted. Returned light crosses the support twice (once on the way down and once on the way back up), so `support_pass = 10**(-2 * D_support)`. Raising `anti_halation_od` by one unit divides every `A_up` entry by 10; setting `anti_halation_od` to 0.02 (as in `remjetfree800`) multiplies it by roughly 3.4 relative to `generic400`.
 
 The lateral spread of the returned light is a normalised Gaussian whose radius follows
 
@@ -160,12 +160,12 @@ The fast population is the only one meaningfully active at the speed point; it s
 | Raw value | Relative to mid-grey | E_abs (photons/µm²) | Dye D | D above fog |
 |---:|---:|---:|---:|---:|
 | 0.0 | — | 0.0 | 0.0049 | 0.0 |
-| 0.01026 | −4.13 EV | 5.1 | 0.0995 | 0.0946 |
-| 0.18 | 0 EV | 89.8 | 0.6758 | 0.6709 |
-| 0.36 | +1 EV | 179.6 | 1.2278 | 1.2229 |
-| 0.72 | +2 EV | 359.2 | 1.6506 | 1.6457 |
-| 1.44 | +3 EV | 718.3 | 1.8337 | 1.8288 |
-| 5.76 | +5 EV | 2873.4 | 2.4021 | 2.3972 |
+| 0.01026 | −4.13 EV | 5.1 | 0.0992 | 0.0943 |
+| 0.18 | 0 EV | 89.7 | 0.6750 | 0.6701 |
+| 0.36 | +1 EV | 179.4 | 1.2267 | 1.2218 |
+| 0.72 | +2 EV | 358.7 | 1.6502 | 1.6453 |
+| 1.44 | +3 EV | 717.4 | 1.8332 | 1.8283 |
+| 5.76 | +5 EV | 2869.5 | 2.4019 | 2.3970 |
 | ∞ | — | — | 2.432 | 2.427 |
 
 `remjetfree800` doubles the sensitivities because the ISO 800 exposure scale is half of ISO 400 (more uniform halation adds a little density). `finegrain100` uses populations (N, d, s, Y, cloud σ) = (1.0, 0.90 µm, 0.45, 0.85, 1.6), (5.0, 0.65 µm, 0.050, 0.52, 1.1), (7.0, 0.45 µm, 0.0115, 0.28, 0.8), ISO 100, fog 0.0015, D_max 2.35.
@@ -219,7 +219,7 @@ Scanner channel `c` has response `R_c(λ)` (Gaussian at 650/550/450 nm with FWHM
 Z_c(x,y) = ∫ w(λ) R_c(λ) * 10^(−D_mask(λ)) * 10^(−Σ_d D_d(x,y) s_d(λ)) dλ
 ```
 
-`Z_c` is the raw `.npz` field `raw_scanner_linear` (transmittance, 0..1). Unexposed film gives the orange mask: approximately R 0.812, G 0.494, B 0.174, i.e. status densities R 0.090, G 0.306, B 0.759.
+`Z_c` is the raw `.npz` field `raw_scanner_linear` (transmittance, 0..1). Unexposed film gives the orange mask: approximately R 0.8124, G 0.4938, B 0.1739, i.e. status densities R 0.0902, G 0.3064, B 0.7597.
 
 The implementation loops over wavelengths and accumulates three RGB arrays, so no full spectral cube is stored. The 16-bit raw PNG quantises `Z_c` linearly (`round(65535 * Z_c)`) with no gamma. The 8-bit negative-view PNG applies the sRGB transfer function only as a display convenience.
 
@@ -239,7 +239,7 @@ with fixed reference `D_ref = (0.4, 0.4, 0.4)` µm-independent decadic density. 
 M (rows scanner R,G,B; columns dye Y,M,C) =
  [[0.002, 0.034, 0.409],
   [0.030, 0.542, 0.138],
-  [0.552, 0.150, 0.055]]
+  [0.551, 0.150, 0.055]]
 ```
 
 The inverse (pseudo-inverse) estimates dye densities `d = pinv(M) ΔD_sc`, clipped at 0. Complementary dyes drive print channels: `e = [d_C, d_M, d_Y]`. The fixed print curve is
@@ -250,36 +250,36 @@ V_c = clip(e_c / 2.4, 0, 1)^1.25
 
 with no per-image constants. `V` is linear display light; `positive.png` encodes it with sRGB OETF to 16 bits. The approximation compresses high densities because `M` is evaluated only at the reference density and the scanner response is nonlinear at high dye loading; low and mid densities are close to the ground-truth layer densities. The manifest's `inversion` block records the matrix and constants.
 
-## 7. "What if blue were longer"
+## 7. Blue-longer preset
 
-The scenario `blue-longer` changes only the spectral description of the records:
+`--blue-longer` (CLI) and `SpectralConfig.with_blue_longer()` (library) change only the spectral description of the records:
 
 ```
 (R, G, B) centres: (650, 550, 450) -> (650, 550, 700) nm
 ```
 
-Every layer's sensitization band uses its record's new centre and width. `S_B` moves to 700 nm, and the blue-sensitive (yellow-forming) layer is now sensitised around 700 nm. The yellow filter cutoff is unchanged. Recomputing the integrals gives
+Every layer's sensitization band uses its record's new centre and width. `S_B` moves to 700 nm, and the blue-sensitive (yellow-forming) layer is now sensitised around 700 nm. The yellow filter cutoff is unchanged. The 360–780 nm grid contains the 3σ tails of the 700 nm band, so recomputing the integrals gives
 
 ```
-A_down = [[0.2286, 0.0000, 0.6695],
+A_down = [[0.2287, 0.0000, 0.6248],
           [0.0020, 0.5696, 0.0000],
-          [0.4956, 0.0019, 0.1160]]
-base_reflected_fraction = [0.0373, 0.0400, 0.0296]
-A_up   = [[0.00271, 0.00002, 0.01623],
-          [0.00018, 0.02241, 0.00009],
-          [0.02098, 0.00023, 0.00682]]
-halation sigma (µm) = [39.7, 37.0, 41.3]
-effective base-bounce wavelengths (nm) = [640.9, 555.4, 693.9]
+          [0.4953, 0.0019, 0.0933]]
+base_reflected_fraction = [0.0333, 0.0356, 0.0347]
+A_up   = [[0.00243, 0.00000, 0.01684],
+          [0.00016, 0.01997, 0.00000],
+          [0.01869, 0.00020, 0.00490]]
+halation sigma (µm) = [39.7, 37.0, 41.8]
+effective base-bounce wavelengths (nm) = [641.0, 555.4, 710.3]
 ```
 
-Consequences, all emergent:
+Effects from the same transport equations:
 
-* Long-wave "blue" photons are no longer blocked by the yellow filter: 11.6 % are absorbed by the red-sensitised layer (crosstalk), and 3.0 % are reflected at the base. 1.6 % of the incident blue-record fluence returns into the top yellow layer and 0.7 % into the bottom cyan layer after the bounce.
+* Long-wave "blue" photons are no longer blocked by the yellow filter: 9.3 % are absorbed by the red-sensitised layer (crosstalk), and 3.5 % are reflected at the base. 1.7 % of the incident blue-record fluence returns into the top yellow layer and 0.49 % into the bottom cyan layer after the bounce.
 * Red-record photons at 650 nm now also expose the top layer sensitised around 700 nm (22.9 % absorption) and generate a blue-layer halation contribution.
-* The effective blue-record halation radius grows from ~34.6 µm to ~41.3 µm, larger than the green radius.
-* In the demo scene, white lamps and red tail lights shift toward magenta/purple and gain a stronger soft halo. None of this is a grade or channel swap; it is what the same transport equations produce with different spectra.
+* The effective blue-record halation radius grows from 34.6 µm to 41.8 µm, larger than the green radius of 37.0 µm.
+* In the demo scene, white lamps and red tail lights shift toward magenta and gain a stronger halo.
 
-Arbitrary centres can be set via `--red-wavelength-nm`, `--green-wavelength-nm`, `--blue-wavelength-nm` or `SpectralConfig.with_centers`.
+`--blue-wavelength-nm` overrides the 700 nm preset. Arbitrary centres can be set via `--red-wavelength-nm`, `--green-wavelength-nm`, `--blue-wavelength-nm` or `SpectralConfig.with_centers`, provided each band's 3σ tails fit inside the grid.
 
 ## 8. Numerical choices and performance
 

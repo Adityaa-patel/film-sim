@@ -6,10 +6,10 @@ support/orange mask, integrated against a 5500 K scanner illuminant and three
 broadband R/G/B responses.  Nothing is normalised per image, white-balanced
 from image statistics, sharpened or denoised.
 
-The optional positive/inverted rendering is not a creative grade.  It is a
-fixed contact-print inversion: scanner densities are converted to dye status
-densities with a single stock-level crosstalk matrix, the complementary dyes
-drive the R/G/B print exposures, and a fixed print curve returns linear light.
+The optional positive rendering uses a fixed print-curve inversion:
+scanner densities are converted to dye status densities with a single
+stock-level crosstalk matrix, the complementary dyes drive the R/G/B print
+densities, and a fixed curve returns linear light.
 """
 
 from __future__ import annotations
@@ -87,7 +87,7 @@ def unexposed_raw_linear(model: SpectralModel) -> np.ndarray:
 
 def scanner_density(raw_linear: np.ndarray) -> np.ndarray:
     """Decadic status density: -log10(transmittance), clipped only at underflow."""
-    return -np.log10(np.clip(np.asarray(raw_linear, dtype=np.float64), _TINY, 1.0))
+    return -np.log10(np.maximum(np.asarray(raw_linear, dtype=np.float64), _TINY))
 
 
 def scanner_crosstalk_matrix(
@@ -163,16 +163,22 @@ def invert_negative(
         V_c = clip(e_c / D_white, 0, 1) ** print_contrast,
 
     where ``e_c`` is the estimated complementary dye density.  With the
-    defaults, mid-grey (negative dye density ~0.62) maps to ~0.18 linear and
-    paper white is reached at D_white = 2.4.  The same curve and matrix are
-    used for every pixel of every image.  There is no auto exposure, auto
-    white balance, histogram stretch, local tone mapping or per-image update.
+    defaults, mid-grey (negative dye density ~0.67) maps to ~0.2 linear and
+    paper white is reached at D_white = 2.4.  The curve and matrix are fixed
+    constants shared by every pixel and image, so no image statistics enter.
     """
     raw = np.asarray(raw_linear, dtype=np.float64)
     if raw.ndim != 3 or raw.shape[2] != 3:
         raise ValueError(f"raw scan must have shape (H, W, 3); got {raw.shape}")
-    if print_contrast <= 0 or white_density <= 0:
-        raise ValueError("print_contrast and white_density must be > 0")
+    if not np.all(np.isfinite(raw)) or np.any(raw < 0):
+        raise ValueError("raw scan must be finite and non-negative")
+    if (
+        not np.isfinite(print_contrast)
+        or not np.isfinite(white_density)
+        or print_contrast <= 0
+        or white_density <= 0
+    ):
+        raise ValueError("print_contrast and white_density must be finite and > 0")
 
     matrix = scanner_crosstalk_matrix(model, reference_dye_density_ymc)
     inverse = np.linalg.pinv(matrix)

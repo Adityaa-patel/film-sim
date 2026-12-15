@@ -54,7 +54,6 @@ class SpectralModel:
     halation_sigma_per_wavelength_um: np.ndarray
     dye_spectra: np.ndarray
     scanner_response: np.ndarray
-    scanner_dye_weights: np.ndarray
     record_centers_nm: np.ndarray
     tau_peak: np.ndarray
     direct_absorption: np.ndarray
@@ -228,7 +227,9 @@ def build_spectral_model(stock: FilmStock, cfg: SpectralConfig) -> SpectralModel
     dense = mask_optical_density(lam, stock)
     r_base = base_reflectance_spectrum(lam, stock)
     r_eff = r_base * (10.0 ** (-stock.anti_halation_od))
-    support_pass = 10.0 ** (-stock.support_density)
+    # Base-return light crosses the support once on the way down and once on
+    # the way back up.
+    support_pass = 10.0 ** (-2.0 * stock.support_density)
     sigma_lam = halation_sigma_spectrum(lam, stock)
     dyes = dye_spectra(lam)
     scan_resp = scanner_response(lam, weights)
@@ -281,18 +282,6 @@ def build_spectral_model(stock: FilmStock, cfg: SpectralConfig) -> SpectralModel
             if l_idx == 1:
                 w_up = w_up * yf_t
 
-    # Linearised scanner dye crosstalk weights at zero dye density:
-    # weight[c, d] = weighted mean of dye spectrum d under scanner channel c
-    # through the mask.  Used only by the fixed negative inverter.
-    scanner_dye_weights = np.empty((3, 3), dtype=np.float64)
-    for c in range(3):
-        denom = _trapezoid(scan_resp[c] * 10.0 ** (-dense), weights)
-        for d_idx in range(3):
-            scanner_dye_weights[c, d_idx] = (
-                _trapezoid(scan_resp[c] * 10.0 ** (-dense) * dyes[d_idx], weights)
-                / denom
-            )
-
     return SpectralModel(
         lam_nm=lam,
         weights_nm=weights,
@@ -306,7 +295,6 @@ def build_spectral_model(stock: FilmStock, cfg: SpectralConfig) -> SpectralModel
         halation_sigma_per_wavelength_um=sigma_lam,
         dye_spectra=dyes,
         scanner_response=scan_resp,
-        scanner_dye_weights=scanner_dye_weights,
         record_centers_nm=np.asarray(cfg.record_centers_nm, dtype=np.float64),
         tau_peak=tau_peak,
         direct_absorption=direct,

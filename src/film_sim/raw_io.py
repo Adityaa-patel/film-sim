@@ -20,6 +20,7 @@ Two input classes are supported:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Any, Literal
 
@@ -38,6 +39,14 @@ class RawDecodeOptions:
 
     white_balance: Literal["metadata", "daylight", "none"] = "metadata"
     gains_rgb: tuple[float, float, float] | None = None
+
+    def __post_init__(self) -> None:
+        if self.white_balance not in ("metadata", "daylight", "none"):
+            raise ValueError("white_balance must be 'metadata', 'daylight' or 'none'")
+        if self.gains_rgb is not None:
+            values = tuple(float(v) for v in self.gains_rgb)
+            if len(values) != 3 or not all(isfinite(v) and v > 0 for v in values):
+                raise ValueError("gains_rgb must contain three finite positive numbers")
 
 
 @dataclass
@@ -74,6 +83,8 @@ class CameraRawMosaic:
 def _validate_scene_linear(arr: np.ndarray, origin: str) -> np.ndarray:
     if arr.ndim != 3 or arr.shape[2] != 3:
         raise ValueError(f"{origin}: expected shape (H, W, 3); got {arr.shape}")
+    if arr.shape[0] < 1 or arr.shape[1] < 1:
+        raise ValueError(f"{origin}: image must not be empty")
     if not np.issubdtype(arr.dtype, np.floating):
         raise ValueError(
             f"{origin}: scene-linear raw RGB must be floating point, got {arr.dtype}. "
@@ -235,8 +246,8 @@ def _resolve_gains(
 ) -> tuple[tuple[float, float, float, float], str]:
     if options.gains_rgb is not None:
         r, g, b = (float(v) for v in options.gains_rgb)
-        if r <= 0 or g <= 0 or b <= 0:
-            raise ValueError("gains_rgb must contain three positive numbers")
+        if not all(isfinite(v) and v > 0 for v in (r, g, b)):
+            raise ValueError("gains_rgb must contain three finite positive numbers")
         return (r, g, b, g), "explicit_gains_rgb"
     if options.white_balance == "none":
         return (1.0, 1.0, 1.0, 1.0), "none"
@@ -273,6 +284,8 @@ def normalize_cfa_mosaic(
         raise ValueError(
             f"mosaic shape {m.shape} and CFA colour map shape {c.shape} differ"
         )
+    if m.size == 0:
+        raise ValueError("mosaic must not be empty")
     if c.min() < 0 or c.max() > 3:
         raise ValueError("CFA colour indices must be in 0..3 (R, G1, B, G2)")
     black = np.asarray(black_levels, dtype=np.float64)
@@ -285,9 +298,13 @@ def normalize_cfa_mosaic(
     ):
         if arr.shape != (4,):
             raise ValueError(f"{name} must have four values")
+        if not np.all(np.isfinite(arr)):
+            raise ValueError(f"{name} must contain finite values")
     span = white - black
     if np.any(span <= 0):
         raise ValueError("white_levels must exceed black_levels for every CFA channel")
+    if np.any(gain <= 0):
+        raise ValueError("gains must be positive")
     norm = (m.astype(np.float64) - black[c]) / span[c] * gain[c]
     return np.maximum(norm, 0.0).astype(np.float32)
 
@@ -345,7 +362,9 @@ def load_camera_raw(
     normalized = normalize_cfa_mosaic(
         mosaic.mosaic, mosaic.colors, mosaic.black_levels, mosaic.white_levels, gains
     )
-    rgb = bilinear_cfa_reconstruct(normalized, mosaic.colors)
+    rgb = _validate_scene_linear(
+        bilinear_cfa_reconstruct(normalized, mosaic.colors), p.name
+    )
     metadata = _source_metadata(
         p,
         "camera-raw-mosaic",

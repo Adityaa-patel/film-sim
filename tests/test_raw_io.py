@@ -108,6 +108,13 @@ def test_load_scene_linear_rejects_non_raw_data(tmp_path):
     with pytest.raises(ValueError, match="shape"):
         load_scene_linear_npy(badshape)
 
+    empty = tmp_path / "empty.npy"
+    np.save(empty, np.zeros((0, 0, 3), dtype=np.float32))
+    with pytest.raises(ValueError, match="empty"):
+        load_scene_linear_npy(empty)
+    with pytest.raises(ValueError, match="empty"):
+        inspect_raw(empty)
+
     txt = tmp_path / "scene.png"
     txt.write_text("not an image")
     with pytest.raises(ValueError, match="npy or .npz"):
@@ -168,6 +175,16 @@ def test_normalize_cfa_mosaic_black_white_gains_and_highlight_preservation():
         )
     with pytest.raises(ValueError):
         normalize_cfa_mosaic(mosaic[:3], colours, black, white, gains)
+    with pytest.raises(ValueError, match="finite"):
+        normalize_cfa_mosaic(
+            mosaic, colours, (100.0, float("nan"), 100.0, 100.0), white, gains
+        )
+    with pytest.raises(ValueError, match="finite"):
+        normalize_cfa_mosaic(
+            mosaic, colours, black, white, (1.0, float("inf"), 1.0, 1.0)
+        )
+    with pytest.raises(ValueError, match="empty"):
+        normalize_cfa_mosaic(mosaic[:0, :0], colours[:0, :0], black, white, gains)
 
 
 def test_bilinear_cfa_reconstruct_constant_and_known_sites():
@@ -249,7 +266,16 @@ def test_resolve_gains_precedence_and_fallbacks():
         "none_available",
     )
     with pytest.raises(ValueError):
-        _resolve_gains(RawDecodeOptions(gains_rgb=(1, 0, 1)), cam, day)
+        RawDecodeOptions(gains_rgb=(1, 0, 1))
+    for bad_gains in (
+        (float("nan"), 1.0, 1.0),
+        (float("inf"), 1.0, 1.0),
+        (1.0, 1.0, -2.0),
+    ):
+        with pytest.raises(ValueError, match="finite positive"):
+            RawDecodeOptions(gains_rgb=bad_gains)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="white_balance"):
+        RawDecodeOptions(white_balance="bogus")  # type: ignore[arg-type]
 
     # LibRaw reports integer-style multipliers (e.g. NEF daylight 576/256/432/256).
     # They must be normalised to G=1 before use; missing G2 inherits the G gain.

@@ -11,7 +11,6 @@ from .config import (
     FilmStock,
     SimulationConfig,
     SpectralConfig,
-    apply_what_if,
 )
 from .simulate import SimulationResult, simulate
 from .stocks import STOCKS, get_stock
@@ -24,7 +23,6 @@ __all__ = [
     "SimulationResult",
     "SpectralConfig",
     "__version__",
-    "apply_what_if",
     "get_stock",
     "simulate",
 ]

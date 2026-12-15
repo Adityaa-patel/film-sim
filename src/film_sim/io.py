@@ -17,7 +17,7 @@ from typing import Any
 import numpy as np
 
 from .scan import linear_to_uint16, srgb_oetf, srgb_oetf_uint16
-from .simulate import SimulationResult
+from .simulate import SimulationResult, to_jsonable
 
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -103,6 +103,10 @@ def write_outputs(
     ``<stem>_positive.png``       only when ``config.inverted``; 16-bit sRGB positive
     ``<stem>_positive.npz``       only when ``config.inverted``; float32 positive + estimated dyes
     ``<stem>_manifest.json``      parameters, audit matrices and SHA-256 hashes
+
+    A negative-only render removes stale ``<stem>_positive.*`` files from an
+    earlier inverted render with the same stem so old files cannot sit beside a
+    manifest that does not list them.
     """
     if "/" in stem or "\\" in stem or stem in ("", ".", ".."):
         raise ValueError(
@@ -110,8 +114,17 @@ def write_outputs(
         )
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if result.inversion is None:
+        for stale in (out / f"{stem}_positive.png", out / f"{stem}_positive.npz"):
+            if stale.is_file():
+                stale.unlink()
 
-    meta_json = json.dumps(result.manifest, sort_keys=True, separators=(",", ":"))
+    base_manifest = dict(result.manifest)
+    if extra_manifest:
+        base_manifest.update(to_jsonable(extra_manifest))
+    meta_json = json.dumps(
+        base_manifest, sort_keys=True, separators=(",", ":"), allow_nan=False
+    )
     paths: dict[str, Path] = {}
 
     raw_path = out / f"{stem}_raw_negative.npz"
@@ -161,17 +174,14 @@ def write_outputs(
         )
         paths["positive_npz"] = pos_npz
 
-    manifest = dict(result.manifest)
-    if extra_manifest:
-        manifest.update(extra_manifest)
+    manifest = dict(base_manifest)
     manifest["files"] = {
         path.name: {"bytes": path.stat().st_size, "sha256": _sha256(path)}
         for path in sorted(paths.values(), key=lambda p: p.name)
     }
     manifest_path = out / f"{stem}_manifest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False)
+    manifest_path.write_text(manifest_text + "\n", encoding="utf-8")
 
     paths["manifest"] = manifest_path
     return {
@@ -181,7 +191,7 @@ def write_outputs(
     }
 
 
-def load_raw_negative(path: str | Path) -> dict[str, np.ndarray]:
+def load_raw_negative(path: str | Path) -> dict[str, Any]:
     """Load a raw-negative NPZ produced by :func:`write_outputs`.
 
     Returns a dict of arrays; ``metadata_json`` is decoded to a dict under the

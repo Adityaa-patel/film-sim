@@ -7,26 +7,30 @@ import json
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import replace
+from math import isfinite
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ._version import __version__
-from .config import (
-    WHAT_IF_SCENARIOS,
-    SimulationConfig,
-    apply_what_if,
-)
+from .config import SimulationConfig, SpectralConfig
 from .io import write_outputs
-from .raw_io import RawDecodeOptions, inspect_raw, load_raw_frame
+from .raw_io import (
+    RawDecodeOptions,
+    inspect_raw,
+    load_camera_raw_mosaic,
+    load_raw_frame,
+)
 from .simulate import simulate
 from .spectral import build_spectral_model
 from .stocks import STOCKS, get_stock
 
-# Above this many microcells per layer the run is slow and memory-hungry;
-# above the hard limit the process is likely to be killed by the OS.
-_WARN_MICROCELLS = 60_000_000
-_MAX_MICROCELLS = 250_000_000
+# Development keeps several float32/float64 fields per microcell in memory.
+# Above the warning limit a render is slow and uses GBs of RAM; above the hard
+# limit it is likely to exhaust memory, so the CLI refuses to start.
+_WARN_MICROCELLS = 25_000_000
+_MAX_MICROCELLS = 60_000_000
 
 
 def _parse_gains(text: str) -> tuple[float, float, float]:
@@ -39,44 +43,57 @@ def _parse_gains(text: str) -> tuple[float, float, float]:
         values = tuple(float(p) for p in parts)
     except ValueError as exc:
         raise argparse.ArgumentTypeError("raw gains must be numeric (R,G,B)") from exc
-    if any(v <= 0 for v in values):
-        raise argparse.ArgumentTypeError("raw gains must be positive")
+    if not all(isfinite(v) and v > 0 for v in values):
+        raise argparse.ArgumentTypeError("raw gains must be finite and positive")
     return values  # type: ignore[return-value]
 
 
 def _add_spectral_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
-        "--what-if",
-        choices=WHAT_IF_SCENARIOS,
-        default="standard",
-        help="counterfactual physics scenario; 'blue-longer' moves the blue record to 700 nm, past red (650 nm)",
+        "--blue-longer",
+        action="store_true",
+        help="move the blue record to 700 nm, past red at 650 nm",
     )
     parser.add_argument(
         "--red-wavelength-nm",
         type=float,
         default=None,
-        help="override the red record centre wavelength",
+        help="set the red record centre wavelength in nm",
     )
     parser.add_argument(
         "--green-wavelength-nm",
         type=float,
         default=None,
-        help="override the green record centre wavelength",
+        help="set the green record centre wavelength in nm",
     )
     parser.add_argument(
         "--blue-wavelength-nm",
         type=float,
         default=None,
-        help="override the blue record centre wavelength (applied after --what-if)",
+        help="set the blue record centre wavelength in nm (overrides --blue-longer)",
     )
 
 
 def _build_config(
     args: argparse.Namespace, *, inverted: bool | None = None
 ) -> SimulationConfig:
-    stock = get_stock(args.stock)
-    base = SimulationConfig(
-        stock=stock,
+    spectral = SpectralConfig()
+    if args.blue_longer:
+        spectral = spectral.with_blue_longer()
+    overrides = (
+        args.red_wavelength_nm,
+        args.green_wavelength_nm,
+        args.blue_wavelength_nm,
+    )
+    if any(value is not None for value in overrides):
+        centers = list(spectral.record_centers_nm)
+        for idx, value in enumerate(overrides):
+            if value is not None:
+                centers[idx] = float(value)
+        spectral = spectral.with_centers((centers[0], centers[1], centers[2]))
+    return SimulationConfig(
+        stock=get_stock(args.stock),
+        spectral=spectral,
         oversample=int(args.oversample),
         seed=int(args.seed),
         exposure_stops=float(args.exposure_stops),
@@ -84,24 +101,34 @@ def _build_config(
         if inverted is None
         else bool(inverted),
     )
-    config = apply_what_if(base, args.what_if)
-    centers = list(config.spectral.record_centers_nm)
-    overrides = (
-        args.red_wavelength_nm,
-        args.green_wavelength_nm,
-        args.blue_wavelength_nm,
-    )
-    changed = False
-    for idx, value in enumerate(overrides):
-        if value is not None:
-            centers[idx] = float(value)
-            changed = True
-    if changed:
-        config = replace(
-            config,
-            spectral=config.spectral.with_centers((centers[0], centers[1], centers[2])),
-        )  # type: ignore[arg-type]
-    return config
+
+
+def _peek_frame_shape(path: str | Path) -> tuple[int, int]:
+    """Frame size without a full decode, for the micro-lattice size check.
+
+    ``.npy`` is memory-mapped for its header; other containers are read once
+    here so an oversized render is refused before reconstruction/development.
+    """
+    p = Path(path)
+    suffix = p.suffix.lower()
+    if suffix == ".npy":
+        arr = np.load(p, mmap_mode="r", allow_pickle=False)
+        return int(arr.shape[0]), int(arr.shape[1])
+    if suffix == ".npz":
+        from .raw_io import _CANONICAL_KEYS
+
+        with np.load(p, allow_pickle=False) as archive:
+            key = next((k for k in _CANONICAL_KEYS if k in archive.files), None)
+            if key is None:
+                if len(archive.files) != 1:
+                    raise ValueError(
+                        f"{p.name}: npz must contain one array or a key named one of {_CANONICAL_KEYS}"
+                    )
+                key = archive.files[0]
+            shape = archive[key].shape
+        return int(shape[0]), int(shape[1])
+    mosaic = load_camera_raw_mosaic(p)
+    return int(mosaic.mosaic.shape[0]), int(mosaic.mosaic.shape[1])
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
@@ -111,9 +138,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
         gains_rgb=args.raw_gains,
     )
     t0 = time.perf_counter()
-    frame = load_raw_frame(args.input, raw_options)
-    rgb = frame.scene_linear_rgb
-    h, w = rgb.shape[:2]
+    h, w = _peek_frame_shape(args.input)
     microcells = h * w * config.oversample * config.oversample
     if microcells > _MAX_MICROCELLS:
         raise ValueError(
@@ -125,6 +150,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
             f"film-sim: note: {microcells:,} microcells per layer; this may take a while and use several GB of RAM",
             file=sys.stderr,
         )
+    frame = load_raw_frame(args.input, raw_options)
+    rgb = frame.scene_linear_rgb
 
     result = simulate(rgb, config, source_metadata=frame.metadata)
     elapsed = time.perf_counter() - t0
@@ -142,7 +169,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
                 "film_sim_version": __version__,
                 "command": "render",
                 "stock": args.stock,
-                "what_if": config.what_if,
                 "inverted": config.inverted,
             },
         },
@@ -155,7 +181,6 @@ def _cmd_render(args: argparse.Namespace) -> int:
         "pixel_pitch_um": result.pixel_pitch_um,
         "microcell_pitch_um": result.pixel_pitch_um / config.oversample,
         "stock": config.stock.name,
-        "what_if": config.what_if,
         "record_centers_rgb_nm": list(config.spectral.record_centers_nm),
         "oversample": config.oversample,
         "seed": config.seed,
@@ -204,7 +229,7 @@ def _cmd_physics(args: argparse.Namespace) -> int:
     model = build_spectral_model(config.stock, config.spectral)
     payload = {
         "stock": config.stock.name,
-        "what_if": config.what_if,
+        "record_centers_rgb_nm": list(config.spectral.record_centers_nm),
         "spectral": model.describe(),
         "halation_sigma_formula": "sigma(lambda) = halation_sigma_ref_um * (lambda / 650 nm) ** halation_sigma_dispersion",
         "mean_effective_halation_sigma_rgb_um": model.halation_sigma_per_channel_um.tolist(),
@@ -307,7 +332,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ValueError, KeyError, FileNotFoundError, RuntimeError, MemoryError) as exc:
+    except (ValueError, KeyError, OSError, RuntimeError, MemoryError) as exc:
         print(f"film-sim: error: {exc}", file=sys.stderr)
         return 2
 

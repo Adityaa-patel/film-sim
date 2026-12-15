@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
-from film_sim import FilmFormat, SimulationConfig, apply_what_if, get_stock
+from film_sim import FilmFormat, SimulationConfig, SpectralConfig, get_stock
 from film_sim.config import (
     BLUE_LONGER_CENTERS_RGB_NM,
+    STANDARD_RECORD_CENTERS_RGB_NM,
     CrystalPopulation,
     LayerSpec,
-    SpectralConfig,
 )
+from film_sim.scan import scanner_crosstalk_matrix
 from film_sim.spectral import (
     build_spectral_model,
     dye_spectra,
@@ -60,34 +63,79 @@ def test_invalid_configuration_is_rejected():
     with pytest.raises(ValueError):
         SimulationConfig(stock=stock, oversample=9)
     with pytest.raises(ValueError):
-        SimulationConfig(stock=stock, what_if="blue-shorter")
+        SimulationConfig(stock=stock, oversample=3.5)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SimulationConfig(stock=stock, oversample=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SimulationConfig(stock=stock, seed=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        SimulationConfig(stock=stock, exposure_stops=float("nan"))
 
 
-def test_what_if_blue_longer_moves_blue_record_past_red():
+def test_nonfinite_and_malformed_wavelength_configs_are_rejected():
+    # NaN used to pass comparisons in the centre check and produce a silent
+    # all-zero exposure plus NaN tokens in the manifest.
+    for bad in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            SpectralConfig(record_centers_nm=(650.0, 550.0, bad))
+        with pytest.raises(ValueError):
+            SpectralConfig().with_blue_wavelength(bad)
+        with pytest.raises(ValueError):
+            SpectralConfig(lambda_min_nm=bad)
+        with pytest.raises(ValueError):
+            SpectralConfig(lambda_max_nm=bad)
+        with pytest.raises(ValueError):
+            SpectralConfig(step_nm=bad)
+    with pytest.raises(ValueError):
+        SpectralConfig(record_fwhm_nm=(50.0, float("nan"), 55.0))
+
+    # Grid construction is validated instead of failing later in linspace/diff.
+    with pytest.raises(ValueError, match="at least two samples"):
+        SpectralConfig(step_nm=1000.0)  # one sample -> IndexError before
+    with pytest.raises(ValueError, match="integer multiple"):
+        SpectralConfig(step_nm=11.0)  # used to produce a hidden 11.05 nm grid
+    with pytest.raises(ValueError, match="too many samples"):
+        SpectralConfig(lambda_min_nm=300.0, lambda_max_nm=700.0, step_nm=0.1)
+
+    # Stock wavelengths must be finite as well.
     stock = get_stock("generic400")
-    standard = SimulationConfig(stock=stock)
-    blue_longer = apply_what_if(standard, "blue-longer")
-    assert standard.spectral.record_centers_nm == (650.0, 550.0, 450.0)
+    for field in (
+        "filter_cutoff_nm",
+        "filter_width_nm",
+        "mask_cutoff_nm",
+        "mask_width_nm",
+    ):
+        with pytest.raises(ValueError):
+            replace(stock, **{field: float("nan")})
+        with pytest.raises(ValueError):
+            replace(stock, **{field: float("inf")})
+
+
+def test_blue_longer_moves_blue_record_past_red():
+    standard = SpectralConfig()
+    blue_longer = standard.with_blue_longer()
     assert (
-        blue_longer.spectral.record_centers_nm
+        standard.record_centers_nm
+        == STANDARD_RECORD_CENTERS_RGB_NM
+        == (650.0, 550.0, 450.0)
+    )
+    assert (
+        blue_longer.record_centers_nm
         == BLUE_LONGER_CENTERS_RGB_NM
         == (650.0, 550.0, 700.0)
     )
-    assert blue_longer.what_if == "blue-longer"
-    assert (
-        blue_longer.spectral.record_centers_nm[2]
-        > blue_longer.spectral.record_centers_nm[0]
-    )
-    assert apply_what_if(blue_longer, "standard").spectral.record_centers_nm == (
-        650.0,
-        550.0,
-        450.0,
-    )
+    assert blue_longer.record_centers_nm[2] > blue_longer.record_centers_nm[0]
+    # The integration grid covers the 3-sigma tails of the moved band.
+    lam, _ = wavelength_grid(blue_longer)
+    assert lam[0] == 360.0 and lam[-1] == 780.0
+    sigma_b = 55.0 / (2.0 * (2.0 * np.log(2.0)) ** 0.5)
+    assert blue_longer.record_centers_nm[2] + 3 * sigma_b <= 780.0
+    assert blue_longer.record_centers_nm[2] - 3 * sigma_b >= 360.0
 
 
 def test_band_profiles_are_normalised_and_layer_sensitisation_follows_its_record():
     stock = get_stock("generic400")
-    cfg = apply_what_if(SimulationConfig(stock=stock), "blue-longer")
+    cfg = SimulationConfig(stock=stock, spectral=SpectralConfig().with_blue_longer())
     model = build_spectral_model(stock, cfg.spectral)
     lam, weights = wavelength_grid(cfg.spectral)
     integrals = np.sum(model.band_profiles * weights[None, :], axis=1)
@@ -144,10 +192,10 @@ def test_halation_comes_from_base_bounce_and_is_strongest_in_the_reds():
     assert np.allclose(model2.direct_absorption, model.direct_absorption)
 
 
-def test_what_if_blue_longer_changes_transport_crosstalk_and_halation():
+def test_blue_longer_changes_transport_crosstalk_and_halation():
     stock = get_stock("generic400")
     std = build_spectral_model(stock, SimulationConfig(stock=stock).spectral)
-    cfg = apply_what_if(SimulationConfig(stock=stock), "blue-longer")
+    cfg = SimulationConfig(stock=stock, spectral=SpectralConfig().with_blue_longer())
     alt = build_spectral_model(stock, cfg.spectral)
 
     # Blue record @700 nm is no longer blocked by the yellow filter and is
@@ -187,7 +235,9 @@ def test_dyes_and_scanner_weights_are_physical():
     integrals = np.sum(model.scanner_response * model.weights_nm[None, :], axis=1)
     assert np.allclose(integrals, 1.0)
     # Unwanted absorption shows up as off-diagonal scanner crosstalk.
-    mtx = model.scanner_dye_weights  # rows scanner R,G,B; columns dye Y,M,C
+    mtx = scanner_crosstalk_matrix(
+        model, (0.0, 0.0, 0.0)
+    )  # rows scanner R,G,B; columns dye Y,M,C
     assert mtx[2, 0] > 0.45  # blue scanner sees yellow
     assert mtx[1, 1] > 0.45  # green scanner sees magenta
     assert mtx[0, 2] > 0.35  # red scanner sees cyan
@@ -196,10 +246,18 @@ def test_dyes_and_scanner_weights_are_physical():
     assert mtx[2, 0] > 2.0 * mtx[2, 1]  # blue scanner sees yellow more than magenta
 
 
-def test_spectral_config_overrides_validate_range():
+def test_spectral_config_overrides_validate_grid_containment():
     cfg = SpectralConfig()
     assert cfg.with_blue_wavelength(680.0).record_centers_nm[2] == 680.0
-    with pytest.raises(ValueError):
+    assert cfg.with_blue_wavelength(700.0).record_centers_nm[2] == 700.0
+    # A band whose 3-sigma tails leave the integration grid is rejected instead
+    # of being silently truncated (720 nm grid used to cut the 700 nm band).
+    with pytest.raises(ValueError, match="outside"):
+        cfg.with_blue_wavelength(755.0)
+    with pytest.raises(ValueError, match="outside"):
         cfg.with_blue_wavelength(950.0)
     with pytest.raises(ValueError):
         cfg.with_centers((650.0, 550.0))  # type: ignore[arg-type]
+    # Widening the grid makes previously rejected centres valid.
+    wide = SpectralConfig(lambda_min_nm=340.0, lambda_max_nm=860.0)
+    assert wide.with_blue_wavelength(755.0).record_centers_nm[2] == 755.0

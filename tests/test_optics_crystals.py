@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.stats import poisson
 
-from film_sim import SimulationConfig, apply_what_if, get_stock
+from film_sim import SimulationConfig, get_stock
 from film_sim.crystals import (
     _develop_layer_micro,
     characteristic_curve,
@@ -137,14 +137,14 @@ def test_halation_is_lateral_base_bounce_not_an_overlay():
     assert np.all(ex_black.halation == 0)
 
 
-def test_what_if_blue_longer_creates_blue_halation():
+def test_blue_longer_creates_blue_halation():
     stock = get_stock("generic400")
     h = w = 65
     pitch = 30.0
     rgb = np.zeros((h, w, 3), dtype=np.float32)
     rgb[h // 2, w // 2, 2] = 800.0  # blue-only point
     std_cfg = SimulationConfig(stock=stock)
-    alt_cfg = apply_what_if(std_cfg, "blue-longer")
+    alt_cfg = replace(std_cfg, spectral=std_cfg.spectral.with_blue_longer())
     std_model = _model(stock, std_cfg.spectral)
     alt_model = _model(stock, alt_cfg.spectral)
     ex_std = compute_exposure(incident_photons(rgb, std_cfg), std_model, std_cfg, pitch)

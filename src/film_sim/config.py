@@ -14,22 +14,18 @@ Conventions used throughout the package
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
+from math import isfinite, log, sqrt
 from typing import Literal
+
+_MAX_SPECTRAL_SAMPLES = 2001
 
 CHANNEL_ORDER: tuple[str, str, str] = ("R", "G", "B")
 LAYER_DYES: tuple[str, str, str] = ("yellow", "magenta", "cyan")
 LAYER_RECORD_CHANNEL: tuple[int, int, int] = (2, 1, 0)  # B, G, R
-LAYER_SENSITIVITY_NAMES: tuple[str, str, str] = (
-    "blue-sensitive",
-    "green-sensitive",
-    "red-sensitive",
-)
-WHAT_IF_SCENARIOS: tuple[str, ...] = ("standard", "blue-longer")
 
-# Standard record centres (R, G, B) and the "what if blue were longer" world.
-# In that counterfactual the record called blue is moved past red
-# (700 nm > 650 nm).  Input channel identities do not change; the spectral
-# band and the sensitization of its matching halide layer do.
+# Standard record centres (R, G, B) and the blue-longer preset, which moves
+# the blue record past red (700 nm > 650 nm).  Input channel identities stay
+# the same; the spectral band and its matching halide layer move together.
 STANDARD_RECORD_CENTERS_RGB_NM: tuple[float, float, float] = (650.0, 550.0, 450.0)
 BLUE_LONGER_CENTERS_RGB_NM: tuple[float, float, float] = (650.0, 550.0, 700.0)
 
@@ -64,6 +60,18 @@ class CrystalPopulation:
 
     def __post_init__(self) -> None:
         _require(self.name != "", "crystal population name must not be empty")
+        numeric = (
+            ("areal_density_per_um2", self.areal_density_per_um2),
+            ("diameter_um", self.diameter_um),
+            ("absorption_efficiency", self.absorption_efficiency),
+            ("sensitivity", self.sensitivity),
+            ("dye_yield_um2", self.dye_yield_um2),
+            ("cloud_sigma_um", self.cloud_sigma_um),
+        )
+        _require(
+            all(isfinite(float(value)) for _, value in numeric),
+            f"{self.name}: numeric parameters must be finite",
+        )
         _require(self.areal_density_per_um2 > 0, f"{self.name}: density must be > 0")
         _require(self.diameter_um > 0, f"{self.name}: diameter must be > 0")
         _require(
@@ -72,7 +80,9 @@ class CrystalPopulation:
         )
         _require(self.sensitivity > 0, f"{self.name}: sensitivity must be > 0")
         _require(
-            isinstance(self.threshold_hits, int) and self.threshold_hits >= 1,
+            isinstance(self.threshold_hits, int)
+            and not isinstance(self.threshold_hits, bool)
+            and self.threshold_hits >= 1,
             f"{self.name}: threshold_hits must be an integer >= 1",
         )
         _require(self.dye_yield_um2 >= 0, f"{self.name}: dye_yield_um2 must be >= 0")
@@ -108,8 +118,9 @@ class LayerSpec:
             len(self.populations) > 0, f"{self.dye}: at least one population required"
         )
         _require(
-            self.forward_scatter_sigma_um >= 0,
-            f"{self.dye}: forward_scatter_sigma_um must be >= 0",
+            isfinite(self.forward_scatter_sigma_um)
+            and self.forward_scatter_sigma_um >= 0,
+            f"{self.dye}: forward_scatter_sigma_um must be finite and >= 0",
         )
         names = [p.name for p in self.populations]
         _require(
@@ -152,8 +163,17 @@ class FilmFormat:
 
     def __post_init__(self) -> None:
         _require(
-            self.image_width_mm > 0 and self.image_height_mm > 0,
-            "frame dimensions must be > 0",
+            all(
+                isfinite(float(v))
+                for v in (
+                    self.image_width_mm,
+                    self.image_height_mm,
+                    self.strip_width_mm,
+                )
+            )
+            and self.image_width_mm > 0
+            and self.image_height_mm > 0,
+            "frame dimensions must be finite and > 0",
         )
         _require(self.strip_width_mm > 0, "strip width must be > 0")
 
@@ -210,6 +230,26 @@ class FilmStock:
             == LAYER_RECORD_CHANNEL,
             "layer record channels must be B, G, R for yellow, magenta, cyan layers",
         )
+        numeric = (
+            ("iso", self.iso),
+            ("fog_fraction", self.fog_fraction),
+            ("filter_tau_peak", self.filter_tau_peak),
+            ("filter_cutoff_nm", self.filter_cutoff_nm),
+            ("filter_width_nm", self.filter_width_nm),
+            ("anti_halation_od", self.anti_halation_od),
+            ("halation_sigma_ref_um", self.halation_sigma_ref_um),
+            ("halation_sigma_dispersion", self.halation_sigma_dispersion),
+            ("support_density", self.support_density),
+            ("mask_peak_density", self.mask_peak_density),
+            ("mask_cutoff_nm", self.mask_cutoff_nm),
+            ("mask_width_nm", self.mask_width_nm),
+        )
+        _require(
+            all(isfinite(float(value)) for _, value in numeric)
+            and len(self.base_reflectance_rgb) == 3
+            and all(isfinite(float(v)) for v in self.base_reflectance_rgb),
+            "stock parameters must be finite",
+        )
         _require(self.iso > 0, "iso must be > 0")
         _require(0 <= self.fog_fraction < 1, "fog_fraction must be in [0, 1)")
         _require(
@@ -232,11 +272,6 @@ class FilmStock:
         _require(self.mask_width_nm > 0, "mask_width_nm must be > 0")
 
     @property
-    def base_reflectance_blue_green_red(self) -> tuple[float, float, float]:
-        """Base reflectance in RGB order (the tuple is stored in RGB order)."""
-        return self.base_reflectance_rgb
-
-    @property
     def effective_base_reflectance_rgb(self) -> tuple[float, float, float]:
         """Diffuse base reflectance after attenuation by the anti-halation layer."""
         ah = 10.0 ** (-self.anti_halation_od)
@@ -247,34 +282,80 @@ class FilmStock:
 class SpectralConfig:
     """Spectral bands for the three raw channels, in R, G, B order."""
 
-    lambda_min_nm: float = 380.0
-    lambda_max_nm: float = 720.0
+    lambda_min_nm: float = 360.0
+    lambda_max_nm: float = 780.0
     step_nm: float = 5.0
-    record_centers_nm: tuple[float, float, float] = (650.0, 550.0, 450.0)
+    record_centers_nm: tuple[float, float, float] = STANDARD_RECORD_CENTERS_RGB_NM
     record_fwhm_nm: tuple[float, float, float] = (50.0, 45.0, 55.0)
 
     def __post_init__(self) -> None:
+        bounds = (self.lambda_min_nm, self.lambda_max_nm, self.step_nm)
+        _require(
+            all(isfinite(float(v)) for v in bounds),
+            "wavelength bounds and step_nm must be finite",
+        )
         _require(self.lambda_min_nm < self.lambda_max_nm, "invalid wavelength range")
         _require(self.step_nm > 0, "step_nm must be > 0")
+        span_steps = (self.lambda_max_nm - self.lambda_min_nm) / self.step_nm
+        n_steps = round(span_steps)
+        _require(
+            n_steps >= 1,
+            "wavelength grid must contain at least two samples; "
+            "lambda_max_nm - lambda_min_nm must be >= step_nm",
+        )
+        _require(
+            abs(span_steps - n_steps) <= 1e-9 * max(1.0, abs(span_steps)),
+            "lambda_max_nm - lambda_min_nm must be an integer multiple of step_nm",
+        )
+        _require(
+            n_steps + 1 <= _MAX_SPECTRAL_SAMPLES,
+            f"wavelength grid has too many samples ({n_steps + 1} > {_MAX_SPECTRAL_SAMPLES})",
+        )
         _require(
             len(self.record_centers_nm) == 3, "record_centers_nm needs R, G, B values"
         )
         _require(len(self.record_fwhm_nm) == 3, "record_fwhm_nm needs R, G, B values")
-        for c, fwhm in zip(self.record_centers_nm, self.record_fwhm_nm):
-            _require(300 <= c <= 900, f"record centre {c} nm outside supported range")
-            _require(fwhm > 0, "record FWHM must be > 0")
+        for center, fwhm in zip(self.record_centers_nm, self.record_fwhm_nm):
+            _require(
+                isfinite(float(center)) and isfinite(float(fwhm)) and fwhm > 0,
+                "record centres and FWHMs must be finite, with FWHM > 0",
+            )
+        self._validate_centers(self.record_centers_nm)
+
+    def _validate_centers(self, centers_rgb_nm: tuple[float, float, float]) -> None:
+        """Require each band to fit inside the integration grid to 3 sigma."""
+        if len(centers_rgb_nm) != 3:
+            raise ValueError("record centres need R, G, B values")
+        for center, fwhm in zip(centers_rgb_nm, self.record_fwhm_nm):
+            if not isfinite(float(center)):
+                raise ValueError(f"record centre {center!r} nm must be finite")
+            sigma = fwhm / (2.0 * sqrt(2.0 * log(2.0)))
+            low = center - 3.0 * sigma
+            high = center + 3.0 * sigma
+            if low < self.lambda_min_nm - 1e-9 or high > self.lambda_max_nm + 1e-9:
+                raise ValueError(
+                    f"record centre {center:g} nm with FWHM {fwhm:g} nm spans "
+                    f"{low:.1f}-{high:.1f} nm, outside the {self.lambda_min_nm:g}-"
+                    f"{self.lambda_max_nm:g} nm grid; widen lambda_min_nm/lambda_max_nm"
+                )
 
     def with_centers(
         self, centers_rgb_nm: tuple[float, float, float]
     ) -> SpectralConfig:
-        for c in centers_rgb_nm:
-            _require(300 <= c <= 900, f"record centre {c} nm outside supported range")
-        return replace(self, record_centers_nm=tuple(float(c) for c in centers_rgb_nm))  # type: ignore[arg-type]
+        if len(centers_rgb_nm) != 3:
+            raise ValueError("record centres need R, G, B values")
+        centers = tuple(float(c) for c in centers_rgb_nm)
+        self._validate_centers(centers)  # type: ignore[arg-type]
+        return replace(self, record_centers_nm=centers)  # type: ignore[arg-type]
 
     def with_blue_wavelength(self, wavelength_nm: float) -> SpectralConfig:
         return self.with_centers(
             (self.record_centers_nm[0], self.record_centers_nm[1], float(wavelength_nm))
         )
+
+    def with_blue_longer(self) -> SpectralConfig:
+        """Move the blue record to 700 nm, past red at 650 nm."""
+        return self.with_centers(BLUE_LONGER_CENTERS_RGB_NM)
 
 
 @dataclass(frozen=True)
@@ -287,23 +368,23 @@ class SimulationConfig:
     exposure_stops: float = 0.0
     oversample: int = 3
     seed: int = 0
-    what_if: str = "standard"
     inverted: bool = False
 
     def __post_init__(self) -> None:
         _require(
-            3 <= self.oversample <= 8, "oversample must be an integer between 3 and 8"
+            isinstance(self.oversample, int)
+            and not isinstance(self.oversample, bool)
+            and 3 <= self.oversample <= 8,
+            "oversample must be an integer between 3 and 8",
         )
         _require(
-            self.what_if in WHAT_IF_SCENARIOS,
-            f"what_if must be one of {WHAT_IF_SCENARIOS}",
+            isfinite(self.exposure_stops) and -30 <= self.exposure_stops <= 30,
+            "exposure_stops must be finite and within [-30, 30]",
         )
         _require(
-            -30 <= self.exposure_stops <= 30,
-            "exposure_stops is outside the supported range",
-        )
-        _require(
-            isinstance(self.seed, int) and self.seed >= 0,
+            isinstance(self.seed, int)
+            and not isinstance(self.seed, bool)
+            and self.seed >= 0,
             "seed must be a non-negative integer",
         )
 
@@ -318,27 +399,3 @@ class SimulationConfig:
         sensitivity differences come from the physics of the stack.
         """
         return (78.0 / self.stock.iso) * 4090.0 * (2.0**self.exposure_stops)
-
-
-# ``what_if`` helpers are kept next to the config so CLI and library use one
-# definition of each scenario.
-
-
-def apply_what_if(config: SimulationConfig, scenario: str) -> SimulationConfig:
-    """Return a copy of *config* with a named counterfactual physics scenario.
-
-    ``blue-longer`` moves the blue record to 700 nm, past the red record at
-    650 nm.  The blue-sensitive layer and the exposing band move with it; all
-    transport, halation and crosstalk are then recomputed from that spectrum.
-    """
-    _require(scenario in WHAT_IF_SCENARIOS, f"unknown what-if scenario: {scenario!r}")
-    if scenario == "standard":
-        standard_spectral = replace(
-            config.spectral, record_centers_nm=STANDARD_RECORD_CENTERS_RGB_NM
-        )
-        return replace(config, what_if="standard", spectral=standard_spectral)
-    return replace(
-        config,
-        spectral=config.spectral.with_centers(BLUE_LONGER_CENTERS_RGB_NM),
-        what_if="blue-longer",
-    )
